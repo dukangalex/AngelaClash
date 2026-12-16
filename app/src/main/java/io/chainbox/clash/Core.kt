@@ -158,7 +158,8 @@ class ClashVpnService : VpnService() {
         return try {
             val builder = Builder()
                 .setSession("AngelaClash")
-                .setMtu(1500)
+                .setMtu(9000)
+                .setBlocking(false)
                 .addAddress("172.19.0.1", 30)
                 .addAddress("fdfe:dcba:9876::1", 126)
                 .addRoute("0.0.0.0", 0)

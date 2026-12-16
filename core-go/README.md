@@ -9,9 +9,15 @@ Go c-shared wrapper around the mihomo kernel for AngelaClash. Produces
   `go.mod` `replace` to the local audited clone at
   `../../rust-rule-match/mihomo-src` (git describe = `v1.19.35`). Dropping
   the replace builds against the published module of the same version.
-- Build tags: `with_gvisor` (same as upstream Makefile; enables the gVisor
-  TUN stack, WireGuard and Tailscale outbounds). Default TUN stack stays
-  mihomo's default, `mips`.
+- Build tags: `foss with_gvisor cmfa` (same as ClashMetaForAndroid's core
+  build). `cmfa` is load-bearing on Android: without it, sing-tun tries to
+  read `/data/system/packages.xml` for its package manager, the app sandbox
+  denies it, and the TUN listener fails to start. Default TUN stack stays
+  mihomo's default, `mips`. In TUN mode the wrapper also pins MTU 9000,
+  inet4 `172.19.0.1/30`, inet6 `fdfe:dcba:9876::1/126` and dns-hijack
+  `any:53` to match the VpnService builder, and mirrors the core log to
+  `<home_dir>/core.log` (sandbox only, may contain node names) so TUN
+  failures report the real reason.
 - Wrapper logic: `internal/core` (pure Go, desktop-testable). C ABI shim:
   `main.go`. Desktop smoke: `cmd/smoke`.
 

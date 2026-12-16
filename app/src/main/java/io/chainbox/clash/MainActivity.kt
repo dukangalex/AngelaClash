@@ -131,7 +131,15 @@ private fun App(startTab: String? = null) {
     var showLogs by remember { mutableStateOf(false) }
     var subs by remember { mutableStateOf(store.loadSubscriptions()) }
     var mode by remember { mutableStateOf(store.mode) }
-    var selectedNode by remember { mutableStateOf(store.selectedNode) }
+    var selectedNode by remember {
+        // A stored selection may point at an info entry from an older
+        // build; fall back to the first real node.
+        val all = subs.flatMap { it.nodes }
+        val valid = store.selectedNode.takeIf { sel -> all.any { it.name == sel } }
+            ?: all.firstOrNull()?.name ?: ""
+        if (valid != store.selectedNode) store.selectedNode = valid
+        mutableStateOf(valid)
+    }
     var connected by remember { mutableStateOf(CoreState.connected) }
     var coreError by remember { mutableStateOf("") }
 
@@ -211,7 +219,9 @@ private fun App(startTab: String? = null) {
                         onImported = { sub ->
                             store.saveSubscription(sub)
                             subs = store.loadSubscriptions()
-                            if (selectedNode.isBlank() && sub.nodes.isNotEmpty()) {
+                            if ((selectedNode.isBlank() ||
+                                    subs.flatMap { it.nodes }.none { it.name == selectedNode }) &&
+                                sub.nodes.isNotEmpty()) {
                                 selectedNode = sub.nodes.first().name
                                 store.selectedNode = selectedNode
                             }
@@ -377,7 +387,11 @@ private fun HomeScreen(
             selectedNode.contains("香港") -> "香港"
             selectedNode.contains("新加坡") -> "新加坡"
             selectedNode.contains("洛杉矶") || selectedNode.contains("美国") -> "洛杉矶"
-            selectedNode.isNotBlank() -> selectedNode.take(6)
+            selectedNode.contains("台北") || selectedNode.contains("台湾") -> "台北"
+            selectedNode.contains("首尔") || selectedNode.contains("韩国") -> "首尔"
+            selectedNode.contains("法兰克福") || selectedNode.contains("德国") -> "法兰克福"
+            selectedNode.contains("伦敦") || selectedNode.contains("英国") -> "伦敦"
+            // Unknown region: never splice the raw node name into the title.
             else -> "远方"
         }
     }

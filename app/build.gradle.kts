@@ -15,8 +15,8 @@ android {
         applicationId = "io.chainbox.clash"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0-concept"
+        versionCode = 3
+        versionName = "0.2.1-concept"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
@@ -59,6 +59,20 @@ android {
             // Concept build installs beside the production app, never over it.
             applicationIdSuffix = ".concept"
             versionNameSuffix = "-concept"
+            // Pin the concept debug key so trial builds upgrade in place
+            // instead of failing with a signature mismatch when the build
+            // machine's default ~/.android/debug.keystore changes.
+            // concept-debug.keystore is gitignored (*.keystore) and is NOT
+            // the release key; release signing stays on the original path.
+            val conceptDebugKey = rootProject.file("concept-debug.keystore")
+            if (conceptDebugKey.isFile) {
+                signingConfig = signingConfigs.create("conceptDebug") {
+                    storeFile = conceptDebugKey
+                    storePassword = "android"
+                    keyAlias = "androiddebugkey"
+                    keyPassword = "android"
+                }
+            }
         }
         release {
             isMinifyEnabled = false

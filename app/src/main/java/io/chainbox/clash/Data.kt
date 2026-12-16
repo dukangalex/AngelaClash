@@ -23,6 +23,39 @@ import java.net.URLDecoder
  * - Share link / WireGuard .conf / MASQUE JSON: the original text; known
  *   fields are re-emitted explicitly by [generateConfig].
  */
+/**
+ * Subscription info entries (remaining traffic / expiry / official site /
+ * announcements) are not nodes: providers ship them as fake proxies, often
+ * pointing at 0.0.0.0 or a placeholder host. They must never be selectable,
+ * counted, or chosen by default. Filtered at parse time, on load (older
+ * stored subscriptions), and again at config generation.
+ */
+fun isInfoNode(node: ProxyNode): Boolean {
+    val name = node.name.trim()
+    val lower = name.lowercase()
+    // Strong info markers, aligned with the converter's strongExcludeFilter
+    // (mihomoScript.js): these exclude even if a region word also matches.
+    // Weak words （备用/支持/更新...) can appear in real node names, not used.
+    val markers = listOf(
+        "剩余", "已用", "距离下次", "下次重置", "套餐", "到期", "过期",
+        "官网", "官址", "客服", "订阅", "工单", "邮箱", "网址", "公告",
+        "通知", "账户", "余额", "流量:", "流量：", "traffic:", "traffic：",
+        "expire", "announcement", "remaining", "http://", "https://", "t.me/",
+    )
+    if (markers.any { lower.contains(it) }) return true
+    // Placeholder endpoints used by info entries.
+    val server = node.server.trim().lowercase()
+    if (server.isEmpty() || server in setOf(
+            "0.0.0.0", "127.0.0.1", "::", "example.com", "example.org",
+            "localhost",
+        )
+    ) return true
+    if (node.port !in 1..65535) return true
+    return false
+}
+
+fun List<ProxyNode>.realNodes(): List<ProxyNode> = filterNot { isInfoNode(it) }
+
 data class ProxyNode(
     val name: String,
     val type: String,
@@ -107,7 +140,7 @@ class Store(context: Context) {
                 }
                 Subscription(
                     o.optString("id"), o.optString("name"), o.optString("url"),
-                    o.optLong("updatedAt"), nodes, providers,
+                    o.optLong("updatedAt"), nodes.realNodes(), providers,
                     o.optBoolean("autoUpdate", true),
                     o.optLong("upload"), o.optLong("download"),
                     o.optLong("total"), o.optLong("expire"),
@@ -297,7 +330,10 @@ fun fetchSubscription(url: String): String = fetchSubscriptionWithInfo(url).body
  * - WireGuard .conf
  * - Base64-wrapped or plain share-link lists (ss/vmess/vless/trojan/hysteria2)
  */
-fun parseSubscription(body: String): List<ProxyNode> {
+fun parseSubscription(body: String): List<ProxyNode> =
+    parseSubscriptionRaw(body).realNodes()
+
+private fun parseSubscriptionRaw(body: String): List<ProxyNode> {
     val text = body.trim()
     if (text.isEmpty()) return emptyList()
     // WireGuard .conf single node
@@ -856,6 +892,7 @@ fun generateConfig(
     providers: List<RuleProvider> = emptyList(),
     chainEnabled: Boolean = true,
 ): String {
+    @Suppress("NAME_SHADOWING") val nodes = nodes.realNodes()
     val names = nodes.map { it.name }.ifEmpty { listOf("DIRECT") }
     val sel = if (selected in names) selected else names.first()
     return buildString {

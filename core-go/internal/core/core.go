@@ -16,7 +16,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -25,6 +28,7 @@ import (
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/listener"
 	LC "github.com/metacubex/mihomo/listener/config"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
 )
 
@@ -53,6 +57,73 @@ var (
 )
 
 func Version() string { return versionS }
+
+// Core log capture: mihomo logs to stdout, which is lost inside an Android
+// app. Subscribe once and mirror events to <homeDir>/core.log (truncated on
+// each Start, capped) plus an in-memory ring so a TUN start failure can
+// report the real reason instead of "(see core log)". The file stays in the
+// app sandbox; it may contain node names, never upload it verbatim.
+var (
+	logOnce   sync.Once
+	logMu     sync.Mutex
+	logFile   *os.File
+	logBytes  int
+	logRing   []string
+)
+
+const logCapBytes = 512 << 10
+
+func startLogCapture(homeDir string) {
+	logOnce.Do(func() {
+		sub := log.Subscribe()
+		go func() {
+			for ev := range sub {
+				line := ev.Payload
+				logMu.Lock()
+				logRing = append(logRing, line)
+				if len(logRing) > 200 {
+					logRing = logRing[len(logRing)-200:]
+				}
+				if logFile != nil && logBytes < logCapBytes {
+					n, _ := logFile.WriteString(line + "\n")
+					logBytes += n
+				}
+				logMu.Unlock()
+			}
+		}()
+	})
+	logMu.Lock()
+	if logFile != nil {
+		logFile.Close()
+	}
+	f, err := os.OpenFile(filepath.Join(homeDir, "core.log"),
+		os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err == nil {
+		logFile = f
+		logBytes = 0
+	} else {
+		logFile = nil
+	}
+	logRing = nil
+	logMu.Unlock()
+}
+
+// lastTunError returns the most recent TUN-related log line, if any.
+func lastTunError() string {
+	// Give the log goroutine a brief moment to drain pending events.
+	time.Sleep(50 * time.Millisecond)
+	logMu.Lock()
+	defer logMu.Unlock()
+	for i := len(logRing) - 1; i >= 0; i-- {
+		if strings.Contains(logRing[i], "[TUN]") {
+			return logRing[i]
+		}
+	}
+	if len(logRing) > 0 {
+		return logRing[len(logRing)-1]
+	}
+	return ""
+}
 
 func LastError() string {
 	errMu.Lock()
@@ -98,6 +169,7 @@ func Start(configPath, homeDir string, tunFd int) int {
 	}
 	C.SetHomeDir(homeDir)
 	C.SetConfig(configPath)
+	startLogCapture(homeDir)
 
 	cfg, err := executor.ParseWithPath(configPath)
 	if err != nil {
@@ -117,6 +189,14 @@ func Start(configPath, homeDir string, tunFd int) int {
 		cfg.General.Tun.AutoRoute = false
 		cfg.General.Tun.AutoDetectInterface = false
 		cfg.General.Tun.StrictRoute = false
+		// Match the VpnService builder exactly (ClashMetaForAndroid
+		// parity): MTU 9000, gateway 172.19.0.1/30 + fdfe:dcba:9876::1/126,
+		// DNS hijack on any:53. Without this the stack defaults to the
+		// fake-ip range address and MTU 9000 against a 1500-MTU fd.
+		cfg.General.Tun.MTU = 9000
+		cfg.General.Tun.Inet4Address = []netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")}
+		cfg.General.Tun.Inet6Address = []netip.Prefix{netip.MustParsePrefix("fdfe:dcba:9876::1/126")}
+		cfg.General.Tun.DNSHijack = []string{"any:53"}
 	} else {
 		cfg.General.Tun.Enable = false
 		cfg.General.Tun.FileDescriptor = 0
@@ -127,8 +207,13 @@ func Start(configPath, homeDir string, tunFd int) int {
 	if tunFd > 0 && !listener.GetTunConf().Enable {
 		// ReCreateTun swallows the start error into the log and records a
 		// disabled LastTunConf; that is the detectable failure signal.
+		detail := lastTunError()
 		shutdownLocked()
-		setErr(errors.New("tun listener failed to start (see core log)"))
+		if detail != "" {
+			setErr(fmt.Errorf("tun listener failed to start: %s", detail))
+		} else {
+			setErr(errors.New("tun listener failed to start (see core log)"))
+		}
 		return CodeTunStart
 	}
 

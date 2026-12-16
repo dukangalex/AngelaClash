@@ -32,7 +32,7 @@ build() { # abi goarch clang-target
   CGO_ENABLED=1 GOOS=android GOARCH="$goarch" \
   CC="$TOOLCHAIN/${target}${ANDROID_API}-clang" \
   CXX="$TOOLCHAIN/${target}${ANDROID_API}-clang++" \
-  "$GO_BIN" build -buildmode=c-shared -tags with_gvisor -trimpath \
+  "$GO_BIN" build -buildmode=c-shared -tags "foss with_gvisor cmfa" -trimpath \
     -ldflags "-X github.com/metacubex/mihomo/constant.Version=$MIHOMO_VERSION -s -w" \
     -o "$OUT_DIR/$abi/libclash_core.so" .
   # c-shared also emits a .h next to the .so; keep it in core-go/ as the
