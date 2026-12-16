@@ -21,7 +21,7 @@ extern const char *_GoStringPtr(_GoString_ s);
 /* Start of preamble from import "C" comments.  */
 
 
-#line 15 "main.go"
+#line 16 "main.go"
 
 #include <stdlib.h>
 
@@ -93,6 +93,7 @@ extern int clash_core_stop(void);
 extern int clash_core_is_running(void);
 extern char* clash_core_last_error(void);
 extern int clash_core_delay_test(char* name, char* url, int timeoutMs);
+extern int clash_core_traffic(long long* upBps, long long* downBps);
 
 #ifdef __cplusplus
 }

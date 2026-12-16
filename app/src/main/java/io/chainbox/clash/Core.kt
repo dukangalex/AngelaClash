@@ -156,17 +156,41 @@ class ClashVpnService : VpnService() {
 
     private fun startTun(): Boolean {
         return try {
+            val store0 = Store(this)
             val builder = Builder()
                 .setSession("AngelaClash")
                 .setMtu(9000)
                 .setBlocking(false)
                 .addAddress("172.19.0.1", 30)
-                .addAddress("fdfe:dcba:9876::1", 126)
                 .addRoute("0.0.0.0", 0)
-                .addRoute("::", 0)
                 .addDnsServer("172.19.0.2")
-                .addDnsServer("fdfe:dcba:9876::2")
-                .addDisallowedApplication(packageName)
+            if (store0.ipv6Enabled) {
+                builder.addAddress("fdfe:dcba:9876::1", 126)
+                    .addRoute("::", 0)
+                    .addDnsServer("fdfe:dcba:9876::2")
+            }
+            // Per-app proxying (settings page): all / only listed / except
+            // listed. Own package always excluded to avoid a loop.
+            when (store0.perAppMode) {
+                "only" -> {
+                    val allowed = store0.perAppList - packageName
+                    if (allowed.isEmpty()) {
+                        CoreState.lastError = "分应用代理已设为「仅选中应用」但还没选应用，先到设置里选"
+                        return false
+                    }
+                    allowed.forEach { pkg ->
+                        runCatching { builder.addAllowedApplication(pkg) }
+                    }
+                }
+                "except" -> {
+                    builder.addDisallowedApplication(packageName)
+                    store0.perAppList.forEach { pkg ->
+                        if (pkg != packageName)
+                            runCatching { builder.addDisallowedApplication(pkg) }
+                    }
+                }
+                else -> builder.addDisallowedApplication(packageName)
+            }
             tun = builder.establish()
             if (tun == null) {
                 CoreState.lastError = "系统拒绝建立 TUN"
@@ -200,7 +224,7 @@ class ClashVpnService : VpnService() {
             config.writeText(
                 generateConfig(
                     nodes, store.selectedNode, store.mode,
-                    subs.flatMap { it.providers }, store.chainEnabled,
+                    subs.flatMap { it.providers }, store.convertOptions(),
                 )
             )
             val ok = GoCore.start(config.absolutePath, home.absolutePath, tun!!.fd)
@@ -270,6 +294,7 @@ object GoCore {
     private external fun nativeIsRunning(): Boolean
     private external fun nativeLastError(): String
     private external fun nativeDelayTest(name: String, url: String, timeoutMs: Int): Int
+    private external fun nativeTraffic(): LongArray?
 
     fun version(): String = if (available) runCatching { nativeVersion() }.getOrDefault("") else ""
 
@@ -297,6 +322,14 @@ object GoCore {
         if (!available || !isRunning()) return -2
         return runCatching { nativeDelayTest(proxyName, testUrl, timeoutMs).toLong() }
             .getOrDefault(-1)
+    }
+
+    /** Real per-second (up, down) bytes/s from the kernel, null if not running. */
+    fun traffic(): Pair<Long, Long>? {
+        if (!available || !isRunning()) return null
+        val a = runCatching { nativeTraffic() }.getOrNull() ?: return null
+        if (a.size < 2) return null
+        return a[0] to a[1]
     }
 }
 

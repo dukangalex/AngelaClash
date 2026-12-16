@@ -87,9 +87,10 @@ class MainActivity : ComponentActivity() {
                     }
                     val cfg = java.io.File(home, "config.yaml")
                     cfg.writeText(
-                        "mixed-port: 17890\n" + generateConfig(
+                        generateConfig(
                             nodes, store.selectedNode, store.mode,
-                            subs.flatMap { it.providers }, store.chainEnabled,
+                            subs.flatMap { it.providers },
+                            store.convertOptions().copy(mixedPort = 17890),
                         )
                     )
                     val ok = GoCore.start(cfg.absolutePath, home.absolutePath, -1)
@@ -107,6 +108,26 @@ class MainActivity : ComponentActivity() {
         }
         if (intent?.getBooleanExtra("corestop", false) == true) {
             Thread { GoCore.stop() }.start()
+        }
+        // TUN connect hook for device verification when the screen is
+        // locked: only starts if VPN consent was already granted by the
+        // user in the UI; never bypasses the system consent dialog.
+        // Remove all automation hooks before formal release.
+        if (intent?.getBooleanExtra("vpnconnect", false) == true) {
+            val prep = android.net.VpnService.prepare(this)
+            if (prep == null) {
+                startService(Intent(this, ClashVpnService::class.java))
+                android.util.Log.i("ACRM_VPNTEST", "start requested, consent already granted")
+            } else {
+                android.util.Log.i("ACRM_VPNTEST", "consent not granted, cannot start")
+            }
+        }
+        if (intent?.getBooleanExtra("vpnstop", false) == true) {
+            startService(
+                Intent(this, ClashVpnService::class.java)
+                    .setAction(ClashVpnService.ACTION_STOP)
+            )
+            android.util.Log.i("ACRM_VPNTEST", "stop requested")
         }
         val startTab = intent?.getStringExtra("tab")
         setContent { App(startTab) }
@@ -129,6 +150,10 @@ private fun App(startTab: String? = null) {
     }
     var showThemes by remember { mutableStateOf(false) }
     var showLogs by remember { mutableStateOf(false) }
+    var showChain by remember { mutableStateOf(false) }
+    var showConverter by remember { mutableStateOf(false) }
+    var showPerApp by remember { mutableStateOf(false) }
+    remember { store.applyDelaySettings() }
     var subs by remember { mutableStateOf(store.loadSubscriptions()) }
     var mode by remember { mutableStateOf(store.mode) }
     var selectedNode by remember {
@@ -142,11 +167,43 @@ private fun App(startTab: String? = null) {
     }
     var connected by remember { mutableStateOf(CoreState.connected) }
     var coreError by remember { mutableStateOf("") }
+    // Delay state shared by home + proxy pages: null value = tested and
+    // failed, absent key = 未测. Never fabricated.
+    var delays by remember { mutableStateOf<Map<String, Long?>>(emptyMap()) }
+    var testing by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val appScope = rememberCoroutineScope()
+    fun testNodes(targets: List<ProxyNode>) {
+        val todo = targets.filter { it.name !in testing }
+        if (todo.isEmpty()) return
+        testing = testing + todo.map { it.name }
+        appScope.launch {
+            val results = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    todo.map { node -> async { node.name to measureNodeDelay(node) } }
+                        .awaitAll()
+                }
+            }
+            delays = delays + results.associate { it.first to it.second.first }
+            testing = testing - todo.map { it.name }.toSet()
+            val ok = results.count { it.second.first != null }
+            val method = results.firstOrNull()?.second?.second ?: ""
+            AppLog.info("测速完成：$ok/${results.size} 个节点可达（$method）")
+        }
+    }
 
     DisposableEffect(Unit) {
         val listener: (Boolean, String) -> Unit = { v, e -> connected = v; coreError = e }
         CoreState.addListener(listener)
         onDispose { CoreState.removeListener(listener) }
+    }
+
+    // On connect, measure the current node once through the kernel so the
+    // home delay readout is a real number, not 未测 forever.
+    LaunchedEffect(connected, selectedNode) {
+        if (connected && selectedNode.isNotBlank()) {
+            subs.flatMap { it.nodes }.firstOrNull { it.name == selectedNode }
+                ?.let { testNodes(listOf(it)) }
+        }
     }
 
     val vpnLauncher = rememberLauncherForActivityResult(
@@ -171,6 +228,25 @@ private fun App(startTab: String? = null) {
         ) {
             Column(Modifier.fillMaxSize().padding(bottom = 96.dp)) {
                 when {
+                    showChain -> ChainScreen(
+                        store = store,
+                        subs = subs,
+                        selectedNode = selectedNode,
+                        onSelectExit = { selectedNode = it; store.selectedNode = it },
+                        onSubsChanged = { subs = store.loadSubscriptions() },
+                        onBack = { showChain = false },
+                    )
+                    showConverter -> ConverterScreen(
+                        store = store,
+                        subs = subs,
+                        selectedNode = selectedNode,
+                        mode = mode,
+                        onBack = { showConverter = false },
+                    )
+                    showPerApp -> PerAppScreen(
+                        store = store,
+                        onBack = { showPerApp = false },
+                    )
                     showLogs -> LogsScreen(
                         connected = connected,
                         coreError = coreError,
@@ -207,14 +283,21 @@ private fun App(startTab: String? = null) {
                         },
                         onGoSubs = { tab = Tab.SUBS },
                         onOpenLogs = { showLogs = true },
+                        currentDelayMs = delays[selectedNode],
+                        currentDelayTested = delays.containsKey(selectedNode),
+                        currentDelayTesting = selectedNode in testing,
                     )
                     tab == Tab.PROXY -> ProxyScreen(
                         subs = subs,
                         selectedNode = selectedNode,
                         onSelect = { selectedNode = it; store.selectedNode = it },
                         onGoSubs = { tab = Tab.SUBS },
+                        delays = delays,
+                        testing = testing,
+                        onTestNodes = { testNodes(it) },
                     )
                     tab == Tab.SUBS -> SubsScreen(
+                        store = store,
                         subs = subs,
                         onImported = { sub ->
                             store.saveSubscription(sub)
@@ -241,14 +324,20 @@ private fun App(startTab: String? = null) {
                     tab == Tab.SETTINGS -> SettingsScreen(
                         store = store,
                         theme = theme,
+                        subs = subs,
+                        selectedNode = selectedNode,
                         onOpenThemes = { showThemes = true },
                         onOpenLogs = { showLogs = true },
+                        onOpenChain = { showChain = true },
+                        onOpenConverter = { showConverter = true },
+                        onOpenPerApp = { showPerApp = true },
+                        onSubsChanged = { subs = store.loadSubscriptions() },
                     )
                 }
             }
             BottomBar(
                 tab = tab,
-                onTab = { tab = it; showThemes = false; showLogs = false },
+                onTab = { tab = it; showThemes = false; showLogs = false; showChain = false; showConverter = false; showPerApp = false },
                 modifier = Modifier.align(Alignment.BottomCenter)
                     .padding(horizontal = 18.dp, vertical = 18.dp),
             )
@@ -379,7 +468,23 @@ private fun HomeScreen(
     onToggle: () -> Unit,
     onGoSubs: () -> Unit,
     onOpenLogs: () -> Unit = {},
+    currentDelayMs: Long? = null,
+    currentDelayTested: Boolean = false,
+    currentDelayTesting: Boolean = false,
 ) {
+    // Live kernel traffic rates, 1s refresh while connected; honest
+    // placeholder when not connected or the core reports nothing.
+    var traffic by remember { mutableStateOf<Pair<Long, Long>?>(null) }
+    LaunchedEffect(connected) {
+        if (!connected) {
+            traffic = null
+            return@LaunchedEffect
+        }
+        while (true) {
+            traffic = withContext(Dispatchers.IO) { GoCore.traffic() }
+            kotlinx.coroutines.delay(1000)
+        }
+    }
     val t = LocalTheme.current
     val dest = remember(selectedNode) {
         when {
@@ -460,10 +565,25 @@ private fun HomeScreen(
             }
             Spacer(Modifier.height(14.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                // Honest placeholders until the Go core reports real numbers.
-                MiniStat("未测", "当前延迟", Modifier.weight(1f))
-                MiniStat("—", "下载速度", Modifier.weight(1f))
-                MiniStat("—", "上传速度", Modifier.weight(1f))
+                // Real numbers only: last measured delay of the current
+                // node, live kernel traffic rates. 未测/— until measured.
+                MiniStat(
+                    when {
+                        currentDelayTesting -> "测速中…"
+                        currentDelayMs != null -> "$currentDelayMs ms"
+                        currentDelayTested -> "超时"
+                        else -> "未测"
+                    },
+                    "当前延迟", Modifier.weight(1f),
+                )
+                MiniStat(
+                    traffic?.let { formatRate(it.second) } ?: "—",
+                    "下载速度", Modifier.weight(1f),
+                )
+                MiniStat(
+                    traffic?.let { formatRate(it.first) } ?: "—",
+                    "上传速度", Modifier.weight(1f),
+                )
             }
             Spacer(Modifier.height(12.dp))
             Text(
@@ -550,35 +670,13 @@ private fun ProxyScreen(
     selectedNode: String,
     onSelect: (String) -> Unit,
     onGoSubs: () -> Unit,
+    delays: Map<String, Long?> = emptyMap(),
+    testing: Set<String> = emptySet(),
+    onTestNodes: (List<ProxyNode>) -> Unit = {},
 ) {
     val t = LocalTheme.current
     val nodes = subs.flatMap { it.nodes }
-    val scope = rememberCoroutineScope()
-    // Delay state per node name: null = 未测 (never fabricated).
-    var delays by remember { mutableStateOf<Map<String, Long?>>(emptyMap()) }
-    var testing by remember { mutableStateOf<Set<String>>(emptySet()) }
-    fun testNodes(targets: List<ProxyNode>) {
-        if (targets.isEmpty()) return
-        testing = testing + targets.map { it.name }
-        scope.launch {
-            // Real measurement: core delay when integrated (see contract in
-            // Data.kt), otherwise a local TCP connect to server:port.
-            val results = withContext(Dispatchers.IO) {
-                coroutineScope {
-                    targets.map { node ->
-                        async {
-                            node.name to (coreDelayOrNull(node.name)
-                                ?: measureTcpDelay(node))
-                        }
-                    }.awaitAll()
-                }
-            }
-            delays = delays + results.toMap()
-            testing = testing - targets.map { it.name }.toSet()
-            val ok = results.count { it.second != null }
-            AppLog.info("测速完成：$ok/${results.size} 个节点可达（TCP 连接计时）")
-        }
-    }
+    fun testNodes(targets: List<ProxyNode>) = onTestNodes(targets)
     Column(Modifier.fillMaxSize()) {
         Header("代理", "点一个节点，立即改道", badge = if (nodes.isEmpty()) null else "${nodes.size} 个节点")
         if (nodes.isEmpty()) {
@@ -626,8 +724,8 @@ private fun ProxyScreen(
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        if (GoCore.available) "延迟为经代理实测"
-                        else "内核未接通：延迟为本机到节点服务器的 TCP 连接计时，UDP 节点可能显示超时",
+                        if (GoCore.isRunning()) "延迟为内核经代理实测（UDP 节点同样准确）"
+                        else "未连接：延迟为本机到节点服务器的 TCP 连接计时，UDP 节点可能误判超时；连接后测速走内核经代理实测",
                         fontSize = 12.sp, color = t.dim,
                     )
                 }
@@ -742,6 +840,7 @@ private fun NodeRow(
 
 @Composable
 private fun SubsScreen(
+    store: Store,
     subs: List<Subscription>,
     onImported: (Subscription) -> Unit,
     onSave: (Subscription) -> Unit,
@@ -756,6 +855,9 @@ private fun SubsScreen(
     var message by remember { mutableStateOf("") }
     var confirmDeleteId by remember { mutableStateOf<String?>(null) }
     var updatingId by remember { mutableStateOf<String?>(null) }
+    // With existing subscriptions, 我的订阅 comes first and the import
+    // area is collapsed behind a toggle; empty state shows all entries.
+    var importExpanded by remember { mutableStateOf(false) }
 
     fun importBody(body: String, name: String, url: String, info: FetchResult? = null) {
         val nodes = parseSubscription(body)
@@ -764,10 +866,20 @@ private fun SubsScreen(
             AppLog.warn("导入失败：未解析出节点")
             return
         }
+        // Prefer the provider's own profile name from the response
+        // headers; generic caller names fall back to import date.
+        val generic = name.startsWith("订阅 ") || name.startsWith("扫码导入") ||
+            name.startsWith("文件导入")
+        val effectiveName = when {
+            !info?.title.isNullOrBlank() && generic -> info!!.title
+            generic -> "订阅 · " + SimpleDateFormat("MM月dd日", Locale.CHINA)
+                .format(Date()) + "导入"
+            else -> name
+        }
         onImported(
             Subscription(
                 id = "sub-${System.currentTimeMillis()}",
-                name = name,
+                name = effectiveName,
                 url = url,
                 updatedAt = System.currentTimeMillis(),
                 nodes = nodes,
@@ -825,6 +937,12 @@ private fun SubsScreen(
                 } else {
                     onSave(
                         sub.copy(
+                            // Adopt the provider profile name when the
+                            // stored name is still a bare generic one.
+                            name = if (r.title.isNotBlank() &&
+                                (sub.name.matches(Regex("""订阅 \d+""")) ||
+                                    sub.name.startsWith("订阅 · "))
+                            ) r.title else sub.name,
                             nodes = nodes,
                             providers = parseRuleProviders(r.body),
                             updatedAt = System.currentTimeMillis(),
@@ -848,9 +966,11 @@ private fun SubsScreen(
     LaunchedEffect(subs) {
         if (autoChecked) return@LaunchedEffect
         autoChecked = true
+        if (!store.autoUpdateGlobal) return@LaunchedEffect
         val stale = subs.filter {
             it.autoUpdate && it.url.isNotBlank() &&
-                System.currentTimeMillis() - it.updatedAt > 24 * 3600 * 1000L
+                System.currentTimeMillis() - it.updatedAt >
+                store.autoUpdateHours * 3600 * 1000L
         }
         stale.forEach { updateSub(it) }
     }
@@ -938,110 +1058,15 @@ private fun SubsScreen(
     }
 
     Column(Modifier.fillMaxSize()) {
-        Header("订阅", "五种导入方式，任选其一")
+        Header(
+            "订阅",
+            if (subs.isEmpty()) "五种导入方式，任选其一" else "我的订阅在前，导入区可展开",
+        )
         LazyColumn(
             Modifier.fillMaxSize().padding(horizontal = 18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
             contentPadding = PaddingValues(bottom = 20.dp),
         ) {
-            item {
-                // Entry grid: always visible, including the empty state.
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        EntryButton("扫码导入", "二维码", Modifier.weight(1f)) { launchScan() }
-                        EntryButton("从文件导入", "YAML / conf / JSON", Modifier.weight(1f)) {
-                            fileLauncher.launch(arrayOf("*/*"))
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        EntryButton("订阅链接", "粘贴后点导入", Modifier.weight(1f)) {
-                            message = "在下方粘贴订阅链接，再点「导入订阅」"
-                        }
-                        EntryButton("手动添加节点", "分享链接单节点", Modifier.weight(1f)) {
-                            message = "在下方「手动添加节点」粘贴分享链接"
-                        }
-                    }
-                }
-            }
-            item {
-                FloatingCard(Modifier.fillMaxWidth()) {
-                    Text("导入订阅", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = t.text)
-                    Spacer(Modifier.height(6.dp))
-                    Text("粘贴订阅链接，或直接粘贴订阅内容（Clash YAML、分享链接列表、WireGuard .conf、MASQUE JSON）。",
-                        fontSize = 14.sp, color = t.dim)
-                    Spacer(Modifier.height(14.dp))
-                    Box(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
-                            .background(t.bg0).padding(horizontal = 16.dp, vertical = 14.dp)
-                    ) {
-                        if (input.isEmpty()) {
-                            Text("粘贴订阅链接或内容…", fontSize = 14.sp, color = t.dim)
-                        }
-                        BasicTextField(
-                            value = input,
-                            onValueChange = { input = it },
-                            textStyle = TextStyle(color = t.text, fontSize = 14.sp),
-                            cursorBrush = SolidColor(t.accent),
-                            modifier = Modifier.fillMaxWidth(),
-                            maxLines = 8,
-                        )
-                    }
-                    Spacer(Modifier.height(14.dp))
-                    Box(
-                        Modifier.fillMaxWidth().height(54.dp)
-                            .shadow(12.dp, RoundedCornerShape(18.dp))
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(Brush.linearGradient(listOf(t.accent, t.accent2)))
-                            .clickable(enabled = !busy && input.isNotBlank()) {
-                                val text = input; input = ""
-                                importFromText(text, "订阅 ${subs.size + 1}")
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(if (busy) "导入中…" else "导入订阅",
-                            fontSize = 16.sp, fontWeight = FontWeight.Bold, color = t.onAccent)
-                    }
-                }
-            }
-            item {
-                FloatingCard(Modifier.fillMaxWidth()) {
-                    Text("手动添加节点", fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold, color = t.text)
-                    Spacer(Modifier.height(6.dp))
-                    Text("粘贴一条分享链接（ss/vmess/vless/trojan/hysteria2），或单节点 YAML / WireGuard .conf / MASQUE JSON，加入「手动节点」组。",
-                        fontSize = 14.sp, color = t.dim)
-                    Spacer(Modifier.height(14.dp))
-                    Box(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
-                            .background(t.bg0).padding(horizontal = 16.dp, vertical = 14.dp)
-                    ) {
-                        if (manualInput.isEmpty()) {
-                            Text("粘贴分享链接…", fontSize = 14.sp, color = t.dim)
-                        }
-                        BasicTextField(
-                            value = manualInput,
-                            onValueChange = { manualInput = it },
-                            textStyle = TextStyle(color = t.text, fontSize = 14.sp),
-                            cursorBrush = SolidColor(t.accent),
-                            modifier = Modifier.fillMaxWidth(),
-                            maxLines = 8,
-                        )
-                    }
-                    Spacer(Modifier.height(14.dp))
-                    Box(
-                        Modifier.fillMaxWidth().height(50.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(t.surface2)
-                            .clickable(enabled = !busy && manualInput.isNotBlank()) {
-                                addManualNode()
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text("添加节点", fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold, color = t.text)
-                    }
-                }
-            }
             if (message.isNotBlank()) {
                 item {
                     Text(message, fontSize = 13.sp, color = t.accent,
@@ -1067,8 +1092,16 @@ private fun SubsScreen(
                 items(subs) { sub ->
                     FloatingCard(Modifier.fillMaxWidth()) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(sub.name, fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold, color = t.text)
+                            Text(
+                                // Old bare names ("订阅 1") display by date
+                                // until an update brings a profile name.
+                                if (sub.name.matches(Regex("""订阅 \d+""")))
+                                    "订阅 · " + SimpleDateFormat("MM月dd日", Locale.CHINA)
+                                        .format(Date(sub.updatedAt)) + "导入"
+                                else sub.name,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold, color = t.text,
+                            )
                             Spacer(Modifier.weight(1f))
                             Box(
                                 Modifier.clip(RoundedCornerShape(50)).background(t.accentSoft)
@@ -1170,6 +1203,122 @@ private fun SubsScreen(
                     }
                 }
             }
+            if (subs.isNotEmpty()) {
+                item {
+                    Box(
+                        Modifier.fillMaxWidth().height(50.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(t.surface2)
+                            .clickable { importExpanded = !importExpanded },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            if (importExpanded) "收起导入区" else "＋ 导入新订阅",
+                            fontSize = 15.sp, fontWeight = FontWeight.Bold, color = t.text,
+                        )
+                    }
+                }
+            }
+            if (subs.isEmpty() || importExpanded) {
+                item {
+                    // Entry grid: always visible, including the empty state.
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            EntryButton("扫码导入", "二维码", Modifier.weight(1f)) { launchScan() }
+                            EntryButton("从文件导入", "YAML / conf / JSON", Modifier.weight(1f)) {
+                                fileLauncher.launch(arrayOf("*/*"))
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            EntryButton("订阅链接", "粘贴后点导入", Modifier.weight(1f)) {
+                                message = "在下方粘贴订阅链接，再点「导入订阅」"
+                            }
+                            EntryButton("手动添加节点", "分享链接单节点", Modifier.weight(1f)) {
+                                message = "在下方「手动添加节点」粘贴分享链接"
+                            }
+                        }
+                    }
+                }
+                item {
+                    FloatingCard(Modifier.fillMaxWidth()) {
+                        Text("导入订阅", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = t.text)
+                        Spacer(Modifier.height(6.dp))
+                        Text("粘贴订阅链接，或直接粘贴订阅内容（Clash YAML、分享链接列表、WireGuard .conf、MASQUE JSON）。",
+                            fontSize = 14.sp, color = t.dim)
+                        Spacer(Modifier.height(14.dp))
+                        Box(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                                .background(t.bg0).padding(horizontal = 16.dp, vertical = 14.dp)
+                        ) {
+                            if (input.isEmpty()) {
+                                Text("粘贴订阅链接或内容…", fontSize = 14.sp, color = t.dim)
+                            }
+                            BasicTextField(
+                                value = input,
+                                onValueChange = { input = it },
+                                textStyle = TextStyle(color = t.text, fontSize = 14.sp),
+                                cursorBrush = SolidColor(t.accent),
+                                modifier = Modifier.fillMaxWidth(),
+                                maxLines = 8,
+                            )
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        Box(
+                            Modifier.fillMaxWidth().height(54.dp)
+                                .shadow(12.dp, RoundedCornerShape(18.dp))
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(Brush.linearGradient(listOf(t.accent, t.accent2)))
+                                .clickable(enabled = !busy && input.isNotBlank()) {
+                                    val text = input; input = ""
+                                    importFromText(text, "订阅 ${subs.size + 1}")
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(if (busy) "导入中…" else "导入订阅",
+                                fontSize = 16.sp, fontWeight = FontWeight.Bold, color = t.onAccent)
+                        }
+                    }
+                }
+                item {
+                    FloatingCard(Modifier.fillMaxWidth()) {
+                        Text("手动添加节点", fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold, color = t.text)
+                        Spacer(Modifier.height(6.dp))
+                        Text("粘贴一条分享链接（ss/vmess/vless/trojan/hysteria2），或单节点 YAML / WireGuard .conf / MASQUE JSON，加入「手动节点」组。",
+                            fontSize = 14.sp, color = t.dim)
+                        Spacer(Modifier.height(14.dp))
+                        Box(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                                .background(t.bg0).padding(horizontal = 16.dp, vertical = 14.dp)
+                        ) {
+                            if (manualInput.isEmpty()) {
+                                Text("粘贴分享链接…", fontSize = 14.sp, color = t.dim)
+                            }
+                            BasicTextField(
+                                value = manualInput,
+                                onValueChange = { manualInput = it },
+                                textStyle = TextStyle(color = t.text, fontSize = 14.sp),
+                                cursorBrush = SolidColor(t.accent),
+                                modifier = Modifier.fillMaxWidth(),
+                                maxLines = 8,
+                            )
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        Box(
+                            Modifier.fillMaxWidth().height(50.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(t.surface2)
+                                .clickable(enabled = !busy && manualInput.isNotBlank()) {
+                                    addManualNode()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("添加节点", fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold, color = t.text)
+                        }
+                    }
+                }
+            }
             item {
                 Text("订阅链接与原文只存在这台手机上，不上传、不共享；日志自动脱敏。",
                     fontSize = 13.sp, color = t.dim,
@@ -1200,6 +1349,14 @@ private fun EntryButton(
     }
 }
 
+private fun formatRate(bytesPerSec: Long): String = when {
+    bytesPerSec >= 1024L * 1024 ->
+        String.format(Locale.US, "%.1f MB/s", bytesPerSec / 1048576.0)
+    bytesPerSec >= 1024 ->
+        String.format(Locale.US, "%.0f KB/s", bytesPerSec / 1024.0)
+    else -> "$bytesPerSec B/s"
+}
+
 private fun formatBytes(bytes: Long): String = when {
     bytes >= 1024L * 1024 * 1024 ->
         String.format(Locale.US, "%.1f GB", bytes / 1073741824.0)
@@ -1213,8 +1370,14 @@ private fun formatBytes(bytes: Long): String = when {
 private fun SettingsScreen(
     store: Store,
     theme: ZodiacTheme,
+    subs: List<Subscription> = emptyList(),
+    selectedNode: String = "",
     onOpenThemes: () -> Unit,
     onOpenLogs: () -> Unit = {},
+    onOpenChain: () -> Unit = {},
+    onOpenConverter: () -> Unit = {},
+    onOpenPerApp: () -> Unit = {},
+    onSubsChanged: () -> Unit = {},
 ) {
     val t = LocalTheme.current
     val context = LocalContext.current
@@ -1223,14 +1386,74 @@ private fun SettingsScreen(
     var ruleMatch by remember { mutableStateOf(store.ruleMatchEnabled) }
     var selfTest by remember { mutableStateOf("") }
     var testing by remember { mutableStateOf(false) }
+    var ipv6 by remember { mutableStateOf(store.ipv6Enabled) }
+    var sniffer by remember { mutableStateOf(store.snifferEnabled) }
+    var mixedPort by remember { mutableStateOf(store.mixedPort.toString()) }
+    var dnsMode by remember { mutableStateOf(store.dnsMode) }
+    var dnsPreset by remember { mutableStateOf(store.dnsPreset) }
+    var logLevel by remember { mutableStateOf(store.logLevel) }
+    var delayUrl by remember { mutableStateOf(store.delayUrl) }
+    var delayTimeout by remember { mutableStateOf(store.delayTimeoutSec.toString()) }
+    var autoGlobal by remember { mutableStateOf(store.autoUpdateGlobal) }
+    var autoHours by remember { mutableStateOf(store.autoUpdateHours.toString()) }
+    var notice by remember { mutableStateOf("") }
+    val nodes = subs.flatMap { it.nodes }
+    val (chainOk, chainReason) = chainStatus(nodes, selectedNode, store.chainEntryNode, chain)
+
+    val backupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use {
+                        it.write(exportBackup(store).toByteArray(Charsets.UTF_8))
+                    } ?: error("no stream")
+                }.isSuccess
+            }
+            notice = if (ok) "备份已导出（内含订阅链接与节点凭据，请妥善保管）"
+                     else "备份导出失败，请换个位置重试"
+            AppLog.info(if (ok) "备份已导出" else "备份导出失败")
+        }
+    }
+    val restoreLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val text = context.contentResolver.openInputStream(uri)
+                        ?.bufferedReader()?.use { it.readText() }
+                        ?: error("无法打开文件")
+                    importBackup(store, text)
+                }
+            }
+            result.onSuccess {
+                onSubsChanged()
+                notice = "恢复完成：$it 份订阅与设置已导入，重新连接后生效"
+                AppLog.info("备份恢复完成：$it 份订阅")
+            }.onFailure {
+                notice = "恢复失败：文件不是有效的 AngelaClash 备份"
+                AppLog.warn("备份恢复失败：文件无效")
+            }
+        }
+    }
 
     Column(Modifier.fillMaxSize()) {
-        Header("设置", "默认就是好用的，不改也行")
+        Header("设置", "默认就是好用的，改动重新连接后生效")
         LazyColumn(
             Modifier.fillMaxSize().padding(horizontal = 18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
             contentPadding = PaddingValues(bottom = 20.dp),
         ) {
+            if (notice.isNotBlank()) {
+                item {
+                    Text(notice, fontSize = 13.sp, color = t.accent,
+                        modifier = Modifier.padding(horizontal = 6.dp))
+                }
+            }
             item {
                 SettingsGroup("通用") {
                     SettingRow("主题", "${theme.name} · ${theme.colorName}", onClick = onOpenThemes)
@@ -1238,19 +1461,112 @@ private fun SettingsScreen(
                 }
             }
             item {
-                SettingsGroup("代理") {
-                    SwitchRow("链式代理", "入口转发、出口说了算，全程不绕路", chain) {
+                SettingsGroup("链式与转换") {
+                    SettingRow("链式代理配置", if (chainOk) "已启用 · 入口/出口可配" else chainReason,
+                        onClick = onOpenChain)
+                    SwitchRow("链式代理", chainReason, chain) {
                         chain = it; store.chainEnabled = it
                     }
+                    SettingRow("本地转换（托管脚本）",
+                        if (store.converterEnabled) "内置脚本本地运行 · 零外发" else "已关闭 · 最小配置",
+                        onClick = onOpenConverter)
                     SwitchRow("规则匹配加速", "Rust 模块 · 加载失败自动回退 Go 引擎", ruleMatch) {
                         ruleMatch = it; store.ruleMatchEnabled = it
                     }
                 }
             }
             item {
+                SettingsGroup("网络") {
+                    SwitchRow("IPv6 双栈", "TUN 与 DNS 同时下发 v4+v6；关掉只走 IPv4", ipv6) {
+                        ipv6 = it; store.ipv6Enabled = it
+                    }
+                    SwitchRow("流量嗅探", "识别域名让规则更准（sniffer）", sniffer) {
+                        sniffer = it; store.snifferEnabled = it
+                    }
+                    SettingRow("分应用代理",
+                        when (store.perAppMode) {
+                            "only" -> "仅选中应用（${store.perAppList.size} 个）"
+                            "except" -> "排除选中应用（${store.perAppList.size} 个）"
+                            else -> "全部应用"
+                        }, onClick = onOpenPerApp)
+                    TextInputRow("本地混合端口", "0 为关闭；本机 http+socks 入口，如 7890",
+                        mixedPort) { v ->
+                        mixedPort = v.filter { it.isDigit() }.take(5)
+                        mixedPort.toIntOrNull()?.takeIf { it in 0..65535 }
+                            ?.let { store.mixedPort = it }
+                    }
+                }
+            }
+            item {
+                SettingsGroup("DNS") {
+                    ChoiceRow("DNS 模式", listOf("fake-ip" to "Fake-IP", "redir-host" to "Redir-Host"),
+                        dnsMode) { dnsMode = it; store.dnsMode = it }
+                    ChoiceRow("DNS 服务器", listOf(
+                        "aliyun" to "阿里", "tencent" to "腾讯",
+                        "cloudflare" to "Cloudflare", "google" to "Google",
+                    ), dnsPreset) { dnsPreset = it; store.dnsPreset = it }
+                }
+            }
+            item {
+                SettingsGroup("订阅与测速") {
+                    SwitchRow("订阅自动更新", "打开订阅页时刷新过期订阅", autoGlobal) {
+                        autoGlobal = it; store.autoUpdateGlobal = it
+                    }
+                    TextInputRow("自动更新间隔（小时）", "超过这个时长打开订阅页即刷新",
+                        autoHours) { v ->
+                        autoHours = v.filter { it.isDigit() }.take(3)
+                        autoHours.toIntOrNull()?.takeIf { it in 1..720 }
+                            ?.let { store.autoUpdateHours = it }
+                    }
+                    TextInputRow("测速地址", "经代理请求这个地址计时", delayUrl) { v ->
+                        delayUrl = v.trim()
+                        if (delayUrl.startsWith("http")) {
+                            store.delayUrl = delayUrl; store.applyDelaySettings()
+                        }
+                    }
+                    TextInputRow("测速超时（秒）", "超过即判超时", delayTimeout) { v ->
+                        delayTimeout = v.filter { it.isDigit() }.take(2)
+                        delayTimeout.toIntOrNull()?.takeIf { it in 1..60 }?.let {
+                            store.delayTimeoutSec = it; store.applyDelaySettings()
+                        }
+                    }
+                }
+            }
+            item {
+                SettingsGroup("规则与数据") {
+                    SettingRow("GEO 数据", "内置 GeoSite/GeoIP，本地查零外发")
+                    SettingRow("重新释放内置 GEO 数据", "覆盖本机数据文件", onClick = {
+                        scope.launch {
+                            val ok = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    listOf("core", "geodata").forEach { dirName ->
+                                        val dir = java.io.File(context.filesDir, dirName)
+                                            .apply { mkdirs() }
+                                        listOf("GeoSite.dat", "GeoIP.dat").forEach { name ->
+                                            context.assets.open(name).use { input ->
+                                                java.io.File(dir, name).outputStream()
+                                                    .use { input.copyTo(it) }
+                                            }
+                                        }
+                                    }
+                                }.isSuccess
+                            }
+                            notice = if (ok) "GEO 数据已重新释放，重新连接后生效"
+                                     else "GEO 数据释放失败"
+                        }
+                    })
+                    SettingRow("备份", "导出订阅与设置（内含凭据，妥善保管）", onClick = {
+                        backupLauncher.launch("angelaclash-backup.json")
+                    })
+                    SettingRow("恢复", "从备份文件导入订阅与设置", onClick = {
+                        restoreLauncher.launch(arrayOf("application/json", "*/*"))
+                    })
+                }
+            }
+            item {
                 SettingsGroup("内核") {
                     SettingRow("规则引擎", "Rust ${RuleMatch.version()}")
-                    SettingRow("Go 核心", if (GoCore.available) "已就绪" else "下一阶段接入")
+                    SettingRow("Go 核心", if (GoCore.available) GoCore.version() else "未接通")
                     Column(
                         Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
                             .background(t.surface2)
@@ -1276,12 +1592,112 @@ private fun SettingsScreen(
                 }
             }
             item {
-                SettingsGroup("隐私与关于") {
+                SettingsGroup("日志与关于") {
+                    ChoiceRow("日志级别", listOf(
+                        "error" to "错误", "warning" to "警告",
+                        "info" to "信息", "debug" to "调试",
+                    ), logLevel) { logLevel = it; store.logLevel = it }
                     SettingRow("连接与日志", "本地保存，自动脱敏", onClick = onOpenLogs)
+                    SettingRow("导出日志", "脱敏后分享", onClick = {
+                        val text = AppLog.snapshot().reversed()
+                            .joinToString("\n") { "${it.level} ${it.message}" }
+                            .ifBlank { "暂无日志" }
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, text)
+                        }
+                        runCatching {
+                            context.startActivity(Intent.createChooser(send, "导出日志"))
+                        }
+                    })
                     SettingRow("遥测", "无")
-                    SettingRow("版本", "0.1.0 概念车 · GPL-3.0")
+                    SettingRow(
+                        "版本",
+                        remember {
+                            runCatching {
+                                @Suppress("DEPRECATION")
+                                context.packageManager
+                                    .getPackageInfo(context.packageName, 0).versionName
+                            }.getOrNull()?.removeSuffix("-concept") ?: "未知"
+                        } + " 概念车 · GPL-3.0",
+                    )
+                    SettingRow("检查更新", "查 GitHub 最新正式版", onClick = {
+                        notice = "正在检查更新…"
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                runCatching { checkLatestRelease() }
+                            }
+                            result.onSuccess { (tag, _) ->
+                                notice = "GitHub 最新正式版：$tag（概念车试用包由 Angela 直接交付）"
+                            }.onFailure {
+                                notice = humanFetchError(it)
+                            }
+                        }
+                    })
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ChoiceRow(
+    label: String,
+    options: List<Pair<String, String>>,
+    selected: String,
+    onPick: (String) -> Unit,
+) {
+    val t = LocalTheme.current
+    Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+        Text(label, fontSize = 15.sp, color = t.text)
+        Spacer(Modifier.height(8.dp))
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                .background(t.surface2).padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            options.forEach { (key, text) ->
+                val sel = key == selected
+                Box(
+                    Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
+                        .background(if (sel) t.text else Color.Transparent)
+                        .clickable { onPick(key) }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(text, fontSize = 13.sp,
+                        color = if (sel) t.bg0 else t.dim,
+                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TextInputRow(
+    label: String,
+    desc: String,
+    value: String,
+    onChange: (String) -> Unit,
+) {
+    val t = LocalTheme.current
+    Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+        Text(label, fontSize = 15.sp, color = t.text)
+        Text(desc, fontSize = 12.sp, color = t.dim)
+        Spacer(Modifier.height(8.dp))
+        Box(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                .background(t.bg0).padding(horizontal = 14.dp, vertical = 12.dp)
+        ) {
+            BasicTextField(
+                value = value,
+                onValueChange = onChange,
+                textStyle = TextStyle(color = t.text, fontSize = 14.sp),
+                cursorBrush = SolidColor(t.accent),
+                modifier = Modifier.fillMaxWidth(),
+                maxLines = 2,
+            )
         }
     }
 }

@@ -59,6 +59,7 @@ extern int clash_core_stop(void);
 extern int clash_core_is_running(void);
 extern const char *clash_core_last_error(void);
 extern int clash_core_delay_test(const char *name, const char *url, int timeout_ms);
+extern int clash_core_traffic(long long *up_bps, long long *down_bps);
 
 JNIEXPORT jstring JNICALL
 Java_io_chainbox_clash_GoCore_nativeVersion(JNIEnv *env, jobject thiz) {
@@ -102,4 +103,16 @@ Java_io_chainbox_clash_GoCore_nativeDelayTest(JNIEnv *env, jobject thiz,
     (*env)->ReleaseStringUTFChars(env, name, n);
     (*env)->ReleaseStringUTFChars(env, url, u);
     return (jint)rc;
+}
+
+/* Returns long[2] {upBps, downBps}, or null when the core is not running. */
+JNIEXPORT jlongArray JNICALL
+Java_io_chainbox_clash_GoCore_nativeTraffic(JNIEnv *env, jobject thiz) {
+    long long up = 0, down = 0;
+    if (clash_core_traffic(&up, &down) != 0) return NULL;
+    jlongArray out = (*env)->NewLongArray(env, 2);
+    if (!out) return NULL;
+    jlong vals[2] = {(jlong)up, (jlong)down};
+    (*env)->SetLongArrayRegion(env, out, 0, 2, vals);
+    return out;
 }

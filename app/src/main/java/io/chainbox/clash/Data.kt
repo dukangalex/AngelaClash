@@ -40,6 +40,10 @@ fun isInfoNode(node: ProxyNode): Boolean {
         "剩余", "已用", "距离下次", "下次重置", "套餐", "到期", "过期",
         "官网", "官址", "客服", "订阅", "工单", "邮箱", "网址", "公告",
         "通知", "账户", "余额", "流量:", "流量：", "traffic:", "traffic：",
+        // Domain-publish / anti-loss entries ("域名发布页：xxx" leaked into
+        // the selectable list on a real device, 2026-12-16).
+        "域名", "发布页", "发布地址", "最新地址", "防失联", "失联", "防封",
+        "导航页", "永久地址", "备用地址", "更新地址", "请收藏", "收藏本站",
         "expire", "announcement", "remaining", "http://", "https://", "t.me/",
     )
     if (markers.any { lower.contains(it) }) return true
@@ -116,6 +120,82 @@ class Store(context: Context) {
         get() = prefs.getBoolean("ruleMatch", true)
         set(v) = prefs.edit().putBoolean("ruleMatch", v).apply()
 
+    /** Chain entry node name; "" = automatic (first node that is not the exit). */
+    var chainEntryNode: String
+        get() = prefs.getString("chainEntry", "") ?: ""
+        set(v) = prefs.edit().putString("chainEntry", v).apply()
+
+    var converterEnabled: Boolean
+        get() = prefs.getBoolean("converter", true)
+        set(v) = prefs.edit().putBoolean("converter", v).apply()
+
+    var ipv6Enabled: Boolean
+        get() = prefs.getBoolean("ipv6", true)
+        set(v) = prefs.edit().putBoolean("ipv6", v).apply()
+
+    var snifferEnabled: Boolean
+        get() = prefs.getBoolean("sniffer", false)
+        set(v) = prefs.edit().putBoolean("sniffer", v).apply()
+
+    /** Local mixed (http+socks) port; 0 = off. */
+    var mixedPort: Int
+        get() = prefs.getInt("mixedPort", 0)
+        set(v) = prefs.edit().putInt("mixedPort", v).apply()
+
+    var dnsMode: String // fake-ip | redir-host
+        get() = prefs.getString("dnsMode", "fake-ip") ?: "fake-ip"
+        set(v) = prefs.edit().putString("dnsMode", v).apply()
+
+    var dnsPreset: String // aliyun | tencent | cloudflare | google
+        get() = prefs.getString("dnsPreset", "aliyun") ?: "aliyun"
+        set(v) = prefs.edit().putString("dnsPreset", v).apply()
+
+    var logLevel: String // silent|error|warning|info|debug
+        get() = prefs.getString("logLevel", "warning") ?: "warning"
+        set(v) = prefs.edit().putString("logLevel", v).apply()
+
+    var delayUrl: String
+        get() = prefs.getString("delayUrl", DelaySettings.DEFAULT_URL) ?: DelaySettings.DEFAULT_URL
+        set(v) = prefs.edit().putString("delayUrl", v).apply()
+
+    var delayTimeoutSec: Int
+        get() = prefs.getInt("delayTimeout", 8)
+        set(v) = prefs.edit().putInt("delayTimeout", v).apply()
+
+    var autoUpdateGlobal: Boolean
+        get() = prefs.getBoolean("autoUpdateGlobal", true)
+        set(v) = prefs.edit().putBoolean("autoUpdateGlobal", v).apply()
+
+    var autoUpdateHours: Int
+        get() = prefs.getInt("autoUpdateHours", 24)
+        set(v) = prefs.edit().putInt("autoUpdateHours", v).apply()
+
+    var perAppMode: String // all | only | except
+        get() = prefs.getString("perAppMode", "all") ?: "all"
+        set(v) = prefs.edit().putString("perAppMode", v).apply()
+
+    var perAppList: Set<String>
+        get() = prefs.getStringSet("perAppList", emptySet()) ?: emptySet()
+        set(v) = prefs.edit().putStringSet("perAppList", v).apply()
+
+    fun convertOptions(): ConvertOptions = ConvertOptions(
+        chainEnabled = chainEnabled,
+        chainEntryNode = chainEntryNode,
+        converterEnabled = converterEnabled,
+        ipv6 = ipv6Enabled,
+        sniffer = snifferEnabled,
+        mixedPort = mixedPort,
+        dnsMode = dnsMode,
+        dnsPreset = dnsPreset,
+        logLevel = logLevel,
+    )
+
+    /** Apply delay-test settings to the process-wide holder. */
+    fun applyDelaySettings() {
+        DelaySettings.url = delayUrl
+        DelaySettings.timeoutMs = delayTimeoutSec * 1000
+    }
+
     fun loadSubscriptions(): List<Subscription> =
         dir.listFiles { f -> f.extension == "json" }?.sortedBy { it.name }?.mapNotNull { f ->
             runCatching {
@@ -183,7 +263,31 @@ data class FetchResult(
     val download: Long = 0,
     val total: Long = 0,
     val expire: Long = 0,
+    /** Provider-supplied profile name (profile-title / filename), "" if none. */
+    val title: String = "",
 )
+
+/** Decode a `profile-title` header value (plain, or `base64:...`). */
+fun decodeProfileTitle(header: String?): String {
+    val v = header?.trim().orEmpty()
+    if (v.isEmpty()) return ""
+    val decoded = if (v.startsWith("base64:", ignoreCase = true)) {
+        runCatching {
+            String(Base64.decode(v.substring(7).trim(), Base64.DEFAULT), Charsets.UTF_8)
+        }.getOrDefault("")
+    } else v
+    return decoded.trim().take(60)
+}
+
+/** Filename from a Content-Disposition header, minus extension, or "". */
+fun dispositionTitle(header: String?): String {
+    val m = Regex("""filename\*?=(?:UTF-8''|")?([^";]+)""", RegexOption.IGNORE_CASE)
+        .find(header.orEmpty()) ?: return ""
+    val name = runCatching {
+        URLDecoder.decode(m.groupValues[1].trim().trim('"'), "UTF-8")
+    }.getOrDefault(m.groupValues[1].trim().trim('"'))
+    return name.substringBeforeLast('.').trim().take(60)
+}
 
 /** Parse `subscription-userinfo: upload=..; download=..; total=..; expire=..`. */
 fun parseSubscriptionUserInfo(header: String?): FetchResult {
@@ -300,7 +404,9 @@ private fun fetchOnce(url: String, connectTimeoutMs: Int, readTimeoutMs: Int): F
             val info = parseSubscriptionUserInfo(
                 conn.getHeaderField("subscription-userinfo")
             )
-            return info.copy(body = body)
+            val title = decodeProfileTitle(conn.getHeaderField("profile-title"))
+                .ifBlank { dispositionTitle(conn.getHeaderField("Content-Disposition")) }
+            return info.copy(body = body, title = title)
         } catch (e: FetchException) {
             throw e
         } catch (e: SocketTimeoutException) {
@@ -876,6 +982,62 @@ private fun emitLinkFields(sb: StringBuilder, n: ProxyNode) {
     }
 }
 
+/** Everything the settings / chain / converter pages can really change. */
+data class ConvertOptions(
+    val chainEnabled: Boolean = true,
+    val chainEntryNode: String = "",
+    val converterEnabled: Boolean = true,
+    val ipv6: Boolean = true,
+    val sniffer: Boolean = false,
+    val mixedPort: Int = 0,
+    val dnsMode: String = "fake-ip",
+    val dnsPreset: String = "aliyun",
+    val logLevel: String = "warning",
+)
+
+/**
+ * Chain status: (effective, human reason). True chain needs a valid entry
+ * distinct from the exit; without one the chain auto-disables and says why
+ * instead of silently pretending.
+ */
+fun chainStatus(
+    nodes: List<ProxyNode>,
+    exitNode: String,
+    entryNode: String,
+    enabled: Boolean,
+): Pair<Boolean, String> {
+    val real = nodes.realNodes()
+    if (!enabled) return false to "链式已关闭，流量直达出口节点"
+    if (real.isEmpty()) return false to "还没有节点，链式自动停用"
+    val exit = if (real.any { it.name == exitNode }) exitNode else real.first().name
+    // Safe default (2026-12-16 user device: domestic OK, all proxied traffic
+    // dead): NEVER auto-pick an entry. The old behaviour silently used the
+    // first subscription node as chain entry with the switch defaulting on;
+    // if that node is dead or UDP-blocked, every proxied connection fails
+    // while direct traffic works. Chain is effective only when the user has
+    // explicitly configured a valid entry distinct from the exit; otherwise
+    // 默认代理 falls back to the real exit node and no chain config is used.
+    val entry = if (entryNode.isNotBlank() && real.any { it.name == entryNode }) entryNode else ""
+    if (entry.isBlank()) return false to "未配置链式入口，链式自动停用，流量直达出口节点"
+    if (entry == exit) return false to "入口与出口是同一个节点，链式自动停用"
+    return true to "真链式：本地 → 入口「$entry」→ 出口「$exit」，全程不绕路"
+}
+
+/** Effective chain entry name: explicit user pick only, never auto-picked. */
+fun effectiveChainEntry(nodes: List<ProxyNode>, exitNode: String, entryNode: String): String {
+    val real = nodes.realNodes()
+    if (entryNode.isNotBlank() && entryNode != exitNode &&
+        real.any { it.name == entryNode }) return entryNode
+    return ""
+}
+
+private fun dnsNameservers(preset: String): List<String> = when (preset) {
+    "tencent" -> listOf("https://doh.pub/dns-query", "https://dns.alidns.com/dns-query")
+    "cloudflare" -> listOf("https://cloudflare-dns.com/dns-query", "https://dns.google/dns-query")
+    "google" -> listOf("https://dns.google/dns-query", "https://cloudflare-dns.com/dns-query")
+    else -> listOf("https://dns.alidns.com/dns-query", "https://doh.pub/dns-query")
+}
+
 /**
  * Generate the mihomo config the core will run. Dual-stack baseline:
  * DNS answers v4+v6, fake-ip has both ranges, nameservers include v6,
@@ -884,70 +1046,101 @@ private fun emitLinkFields(sb: StringBuilder, n: ProxyNode) {
  * Rule-providers (classical/domain/ipcidr) are emitted verbatim and
  * referenced with RULE-SET before MATCH; cn/direct-named providers go
  * DIRECT, the rest via 默认代理.
+ *
+ * With the local converter (托管脚本) off, generation is minimal: nodes +
+ * groups + MATCH only, no rule-providers / geo rules / fake-ip tuning.
+ * Every option here is wired to a visible settings control; nothing is
+ * a decorative switch.
  */
 fun generateConfig(
     nodes: List<ProxyNode>,
     selected: String,
     mode: String,
     providers: List<RuleProvider> = emptyList(),
-    chainEnabled: Boolean = true,
+    options: ConvertOptions = ConvertOptions(),
 ): String {
     @Suppress("NAME_SHADOWING") val nodes = nodes.realNodes()
     val names = nodes.map { it.name }.ifEmpty { listOf("DIRECT") }
     val sel = if (selected in names) selected else names.first()
+    val (chainEffective, _) = chainStatus(nodes, sel, options.chainEntryNode, options.chainEnabled)
+    val entry = effectiveChainEntry(nodes, sel, options.chainEntryNode)
+    val orderedEntry = if (entry.isNotBlank())
+        listOf(entry) + names.filter { it != entry } else names
     return buildString {
         appendLine("# Generated by AngelaClash concept client. Local only.")
         appendLine("mode: ${if (mode == "global") "global" else if (mode == "direct") "direct" else "rule"}")
-        appendLine("ipv6: true")
+        appendLine("ipv6: ${options.ipv6}")
         appendLine("allow-lan: false")
-        appendLine("log-level: warning")
+        if (options.mixedPort in 1..65535) appendLine("mixed-port: ${options.mixedPort}")
+        appendLine("log-level: ${options.logLevel}")
+        if (options.sniffer) {
+            appendLine("sniffer:")
+            appendLine("  enable: true")
+            appendLine("  sniff:")
+            appendLine("    HTTP:")
+            appendLine("      ports: [80, 8080-8880]")
+            appendLine("      override-destination: true")
+            appendLine("    TLS:")
+            appendLine("      ports: [443, 8443]")
+            appendLine("    QUIC:")
+            appendLine("      ports: [443, 8443]")
+        }
         appendLine("dns:")
         appendLine("  enable: true")
-        appendLine("  ipv6: true")
-        appendLine("  enhanced-mode: fake-ip")
-        appendLine("  fake-ip-range: 198.18.0.1/16")
-        appendLine("  fake-ip-range6: fdfe:dcba:9876::1/64")
+        appendLine("  ipv6: ${options.ipv6}")
+        if (options.converterEnabled && options.dnsMode == "fake-ip") {
+            appendLine("  enhanced-mode: fake-ip")
+            appendLine("  fake-ip-range: 198.18.0.1/16")
+            if (options.ipv6) appendLine("  fake-ip-range6: fdfe:dcba:9876::1/64")
+        } else {
+            appendLine("  enhanced-mode: redir-host")
+        }
         appendLine("  default-nameserver: [223.5.5.5, 2400:3200::1, 1.1.1.1, 2606:4700:4700::1111]")
-        appendLine("  nameserver: [https://dns.alidns.com/dns-query, https://doh.pub/dns-query]")
-        appendLine("  fallback: [\"https://1.1.1.1/dns-query\", \"https://[2606:4700:4700::1111]/dns-query\"]")
+        appendLine("  nameserver: [${dnsNameservers(options.dnsPreset).joinToString(", ")}]")
+        if (options.converterEnabled) {
+            appendLine("  fallback: [\"https://1.1.1.1/dns-query\", \"https://[2606:4700:4700::1111]/dns-query\"]")
+        }
         appendLine("proxies:")
         nodes.forEach { emitProxy(this, it, it.name, chain = false) }
         // True-chain exits: copies whose dialer-proxy is the entry group.
         // Traffic runs entry -> exit end to end; no fallback around the exit.
         // MASQUE chain exits default to network: h2 (QUIC needs entry UDP).
-        nodes.forEach { emitProxy(this, it, it.name + " ·链式", chain = true) }
+        // Only emitted when the chain is actually effective: with no valid
+        // entry configured there must be no dialer-proxy copies at all, so
+        // nothing can route into an empty/dead chain by accident.
+        if (chainEffective) {
+            nodes.forEach { emitProxy(this, it, it.name + " ·链式", chain = true) }
+        }
         val chainNames = nodes.map { it.name + " ·链式" }
-        // Selected node takes effect through group order (mihomo select
-        // groups default to their first member). UI semantics: the user
-        // picks an exit node on the proxy page. With chain on (default),
-        // 默认代理 -> 链式落地 (first) and 链式落地 puts `selected·链式`
-        // first, so traffic runs entry -> selected exit. With chain off,
-        // 默认代理 puts the selected node itself first.
+        // Group order matches the in-app converter baseline:
+        // 默认代理 -> 链式落地 -> 链式入口 -> 自动优选. Select groups default
+        // to their first member, so ordering IS the selection mechanism:
+        // 链式落地 first = selected exit, 链式入口 first = chosen entry.
         val orderedNames = listOf(sel) + names.filter { it != sel }
         val orderedChain = if (nodes.isEmpty()) chainNames
             else listOf("$sel ·链式") + chainNames.filter { it != "$sel ·链式" }
         appendLine("proxy-groups:")
-        // Group order matches the in-app converter baseline:
-        // 默认代理 -> 链式落地 -> 链式入口 -> 自动优选
         appendLine("  - name: 默认代理")
         appendLine("    type: select")
-        if (chainEnabled && nodes.isNotEmpty()) {
+        if (chainEffective) {
             appendLine("    proxies: [链式落地, 自动优选, ${orderedNames.joinToString(", ") { yamlQuote(it) }}]")
+            appendLine("  - name: 链式落地")
+            appendLine("    type: select")
+            appendLine("    proxies: [${orderedChain.joinToString(", ") { yamlQuote(it) }}]")
+            appendLine("  - name: 链式入口")
+            appendLine("    type: select")
+            appendLine("    proxies: [${orderedEntry.joinToString(", ") { yamlQuote(it) }}]")
         } else {
-            appendLine("    proxies: [${orderedNames.joinToString(", ") { yamlQuote(it) }}, 自动优选, 链式落地]")
+            // No chain groups at all: 默认代理 first member is the selected
+            // real exit node, traffic goes straight to it.
+            appendLine("    proxies: [${orderedNames.joinToString(", ") { yamlQuote(it) }}, 自动优选]")
         }
-        appendLine("  - name: 链式落地")
-        appendLine("    type: select")
-        appendLine("    proxies: [${orderedChain.joinToString(", ") { yamlQuote(it) }}]")
-        appendLine("  - name: 链式入口")
-        appendLine("    type: select")
-        appendLine("    proxies: [${names.joinToString(", ") { yamlQuote(it) }}]")
         appendLine("  - name: 自动优选")
         appendLine("    type: url-test")
-        appendLine("    url: https://www.gstatic.com/generate_204")
+        appendLine("    url: ${DelaySettings.url}")
         appendLine("    interval: 300")
         appendLine("    proxies: [${names.joinToString(", ") { yamlQuote(it) }}]")
-        if (providers.isNotEmpty()) {
+        if (options.converterEnabled && providers.isNotEmpty()) {
             appendLine("rule-providers:")
             providers.forEach { p ->
                 appendLine("  ${yamlQuote(p.name)}:")
@@ -962,14 +1155,16 @@ fun generateConfig(
             }
         }
         appendLine("rules:")
-        appendLine("  - GEOSITE,cn,DIRECT")
-        appendLine("  - GEOIP,CN,DIRECT,no-resolve")
-        providers.forEach { p ->
-            val lower = p.name.lowercase()
-            val policy = if (listOf("cn", "china", "direct", "国内")
-                    .any { lower.contains(it) }) "DIRECT" else "默认代理"
-            val noResolve = if (p.behavior == "ipcidr") ",no-resolve" else ""
-            appendLine("  - RULE-SET,${p.name},$policy$noResolve")
+        if (options.converterEnabled) {
+            appendLine("  - GEOSITE,cn,DIRECT")
+            appendLine("  - GEOIP,CN,DIRECT,no-resolve")
+            providers.forEach { p ->
+                val lower = p.name.lowercase()
+                val policy = if (listOf("cn", "china", "direct", "国内")
+                        .any { lower.contains(it) }) "DIRECT" else "默认代理"
+                val noResolve = if (p.behavior == "ipcidr") ",no-resolve" else ""
+                appendLine("  - RULE-SET,${p.name},$policy$noResolve")
+            }
         }
         appendLine("  - MATCH,默认代理")
         appendLine("# selected: ${yamlQuote(sel)}")
@@ -981,22 +1176,32 @@ private fun yamlQuote(s: String): String = "\"" + s.replace("\\", "\\\\").replac
 // ------------------------------------------------------------------ delay
 
 /**
- * Delay-test contract with the Go core (Core.kt is integrated separately):
+ * Delay measurement with an honest method label.
  *
- *   GoCore.delay(proxyName: String, testUrl: String, timeoutMs: Int): Long
- *   -> milliseconds for a real request through that proxy, -1 on failure,
- *      -2 when the core is not running / not integrated yet.
+ * When the Go core is running, the ONLY measurement is the kernel's
+ * through-proxy delay test (URLTest via that exact proxy) — UDP nodes
+ * (hysteria2 / wireguard / masque) are measured correctly there, and a
+ * failure is reported as a failure, never silently re-measured over TCP
+ * (that misjudged every UDP node as timeout on a real device).
+ * TCP connect timing is only the degraded path when the core is not
+ * running, and is labelled as such.
  *
- * Until that lands, the UI measures a real local TCP connect to the node's
- * server:port (entry reachability only — labelled as such, never dressed
- * up as through-proxy latency). UDP-only nodes (hysteria2 / wireguard /
- * masque) may honestly show timeout here. Untested nodes show 未测.
+ * Returns (delayMs or null on failure, method label for UI/log).
  */
-fun coreDelayOrNull(proxyName: String): Long? {
-    // Real through-proxy delay from the Go core when it is running;
-    // null (fall back to TCP timing, labelled as such) otherwise.
-    val d = GoCore.delay(proxyName, "https://www.gstatic.com/generate_204", 8000)
-    return if (d >= 0) d else null
+/** Process-wide delay-test settings, fed from Store (settings page). */
+object DelaySettings {
+    const val DEFAULT_URL = "https://www.gstatic.com/generate_204"
+    @Volatile var url: String = DEFAULT_URL
+    @Volatile var timeoutMs: Int = 8000
+}
+
+fun measureNodeDelay(node: ProxyNode): Pair<Long?, String> {
+    if (GoCore.isRunning()) {
+        val d = GoCore.delay(node.name, DelaySettings.url, DelaySettings.timeoutMs)
+        return (if (d >= 0) d else null) to "内核经代理测速"
+    }
+    return measureTcpDelay(node, DelaySettings.timeoutMs) to
+        "TCP 连接计时（内核未运行，UDP 节点可能误判）"
 }
 
 /** Real TCP connect timing in ms, or null on timeout/refusal. Blocking: IO only. */
@@ -1071,8 +1276,16 @@ object AppLog {
     private val listeners = mutableListOf<() -> Unit>()
 
     fun log(level: String, message: String) {
+        val now = System.currentTimeMillis()
+        val redacted = redactLog(message)
         synchronized(entries) {
-            entries.addLast(LogEntry(System.currentTimeMillis(), level, redactLog(message)))
+            // Dedupe: the same line repeated within 10s (e.g. tapping
+            // 脱敏自检 repeatedly) is written once, not spammed.
+            val last = entries.lastOrNull()
+            if (last != null && last.level == level && last.message == redacted &&
+                now - last.at < 10_000
+            ) return
+            entries.addLast(LogEntry(now, level, redacted))
             while (entries.size > MAX) entries.removeFirst()
         }
         synchronized(listeners) { listeners.toList() }.forEach { it() }
@@ -1090,4 +1303,144 @@ object AppLog {
 
     fun addListener(l: () -> Unit) { synchronized(listeners) { listeners += l } }
     fun removeListener(l: () -> Unit) { synchronized(listeners) { listeners -= l } }
+}
+
+/** Mask node credentials/servers for the config preview page. */
+fun redactConfigPreview(config: String): String =
+    config.lines().joinToString("\n") { line ->
+        val t = line.trimStart()
+        when {
+            t.startsWith("server:") -> line.substringBefore("server:") + "server: ***"
+            else -> redactLog(line)
+        }
+    }
+
+/**
+ * Backup: subscriptions + settings as one JSON document. Contains
+ * subscription URLs and node credentials — the UI warns before export,
+ * and it only ever goes where the user picks in the system file dialog.
+ */
+fun exportBackup(store: Store): String {
+    val subs = JSONArray()
+    store.loadSubscriptions().forEach { sub ->
+        val nodes = JSONArray()
+        sub.nodes.forEach { n ->
+            nodes.put(JSONObject().apply {
+                put("name", n.name); put("type", n.type)
+                put("server", n.server); put("port", n.port); put("raw", n.raw)
+            })
+        }
+        val providers = JSONArray()
+        sub.providers.forEach { p ->
+            providers.put(JSONObject().apply {
+                put("name", p.name); put("behavior", p.behavior); put("raw", p.raw)
+            })
+        }
+        subs.put(JSONObject().apply {
+            put("id", sub.id); put("name", sub.name); put("url", sub.url)
+            put("updatedAt", sub.updatedAt); put("nodes", nodes)
+            put("providers", providers); put("autoUpdate", sub.autoUpdate)
+            put("upload", sub.upload); put("download", sub.download)
+            put("total", sub.total); put("expire", sub.expire)
+        })
+    }
+    val settings = JSONObject().apply {
+        put("theme", store.themeKey); put("mode", store.mode)
+        put("selectedNode", store.selectedNode)
+        put("chain", store.chainEnabled); put("chainEntry", store.chainEntryNode)
+        put("converter", store.converterEnabled); put("ipv6", store.ipv6Enabled)
+        put("sniffer", store.snifferEnabled); put("mixedPort", store.mixedPort)
+        put("dnsMode", store.dnsMode); put("dnsPreset", store.dnsPreset)
+        put("logLevel", store.logLevel); put("delayUrl", store.delayUrl)
+        put("delayTimeout", store.delayTimeoutSec)
+    }
+    return JSONObject().apply {
+        put("app", "AngelaClash"); put("backupVersion", 1)
+        put("subscriptions", subs); put("settings", settings)
+    }.toString(2)
+}
+
+/** Restore a backup document; returns subscription count. Throws on bad input. */
+fun importBackup(store: Store, text: String): Int {
+    val root = JSONObject(text)
+    require(root.optString("app") == "AngelaClash") { "不是 AngelaClash 备份文件" }
+    val subs = root.optJSONArray("subscriptions") ?: JSONArray()
+    var count = 0
+    for (i in 0 until subs.length()) {
+        val o = subs.getJSONObject(i)
+        val nodes = mutableListOf<ProxyNode>()
+        val arr = o.optJSONArray("nodes") ?: JSONArray()
+        for (j in 0 until arr.length()) {
+            val n = arr.getJSONObject(j)
+            nodes += ProxyNode(
+                n.optString("name"), n.optString("type"),
+                n.optString("server"), n.optInt("port"), n.optString("raw"),
+            )
+        }
+        val providers = mutableListOf<RuleProvider>()
+        val parr = o.optJSONArray("providers") ?: JSONArray()
+        for (j in 0 until parr.length()) {
+            val p = parr.getJSONObject(j)
+            providers += RuleProvider(
+                p.optString("name"), p.optString("behavior", "classical"),
+                p.optString("raw"),
+            )
+        }
+        store.saveSubscription(
+            Subscription(
+                o.optString("id").ifBlank { "sub-restore-$i-${System.currentTimeMillis()}" },
+                o.optString("name", "恢复的订阅"), o.optString("url"),
+                o.optLong("updatedAt", System.currentTimeMillis()),
+                nodes.realNodes(), providers,
+                o.optBoolean("autoUpdate", true),
+                o.optLong("upload"), o.optLong("download"),
+                o.optLong("total"), o.optLong("expire"),
+            )
+        )
+        count++
+    }
+    root.optJSONObject("settings")?.let { st ->
+        if (st.has("mode")) store.mode = st.optString("mode", store.mode)
+        if (st.has("selectedNode")) store.selectedNode = st.optString("selectedNode")
+        if (st.has("chain")) store.chainEnabled = st.optBoolean("chain", true)
+        if (st.has("chainEntry")) store.chainEntryNode = st.optString("chainEntry")
+        if (st.has("converter")) store.converterEnabled = st.optBoolean("converter", true)
+        if (st.has("ipv6")) store.ipv6Enabled = st.optBoolean("ipv6", true)
+        if (st.has("sniffer")) store.snifferEnabled = st.optBoolean("sniffer", false)
+        if (st.has("mixedPort")) store.mixedPort = st.optInt("mixedPort", 0)
+        if (st.has("dnsMode")) store.dnsMode = st.optString("dnsMode", "fake-ip")
+        if (st.has("dnsPreset")) store.dnsPreset = st.optString("dnsPreset", "aliyun")
+        if (st.has("logLevel")) store.logLevel = st.optString("logLevel", "warning")
+        if (st.has("delayUrl")) store.delayUrl = st.optString("delayUrl", DelaySettings.DEFAULT_URL)
+        if (st.has("delayTimeout")) store.delayTimeoutSec = st.optInt("delayTimeout", 8)
+        store.applyDelaySettings()
+    }
+    return count
+}
+
+/**
+ * Check the public GitHub releases of dukangalex/AngelaClash.
+ * Returns (latestTag, htmlUrl) or throws with a human message.
+ * User-triggered only; no telemetry, no account.
+ */
+fun checkLatestRelease(): Pair<String, String> {
+    val conn = URL("https://api.github.com/repos/dukangalex/AngelaClash/releases/latest")
+        .openConnection() as HttpURLConnection
+    conn.connectTimeout = 10000
+    conn.readTimeout = 15000
+    conn.setRequestProperty("Accept", "application/vnd.github+json")
+    conn.setRequestProperty("User-Agent", "AngelaClash-concept")
+    try {
+        val code = conn.responseCode
+        if (code !in 200..299) throw FetchException("检查更新失败：GitHub 返回 $code")
+        val body = conn.inputStream.bufferedReader().use { it.readText() }
+        val o = JSONObject(body)
+        return o.optString("tag_name", "未知") to o.optString("html_url", "")
+    } catch (e: FetchException) {
+        throw e
+    } catch (e: Exception) {
+        throw FetchException("检查更新失败：网络不通，请稍后重试")
+    } finally {
+        conn.disconnect()
+    }
 }

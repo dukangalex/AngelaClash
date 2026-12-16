@@ -30,6 +30,7 @@ import (
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 // Error codes returned by Start/Stop; mirrored by the C ABI.
@@ -286,4 +287,19 @@ func DelayTest(name, url string, timeoutMs int) int {
 	}
 	setErr(nil)
 	return int(delay)
+}
+
+// Traffic returns the core's real per-second upload/download rates in
+// bytes/s (mihomo statistic manager blip counters, updated every second
+// by the kernel itself). ok=false when the core is not running, so the
+// UI shows an honest placeholder instead of a fabricated zero-rate.
+func Traffic() (up, down int64, ok bool) {
+	mu.Lock()
+	isRunning := running
+	mu.Unlock()
+	if !isRunning {
+		return 0, 0, false
+	}
+	up, down = statistic.DefaultManager.Now()
+	return up, down, true
 }

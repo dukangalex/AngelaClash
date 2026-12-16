@@ -10,6 +10,7 @@
 //	int clash_core_is_running(void);          // 1/0
 //	const char* clash_core_last_error(void);  // copy before next call, do not free
 //	int clash_core_delay_test(const char* name, const char* url, int timeout_ms); // ms or -1
+//	int clash_core_traffic(long long* up_bps, long long* down_bps); // 0 ok, -1 not running
 package main
 
 /*
@@ -70,6 +71,20 @@ func clash_core_delay_test(name, url *C.char, timeoutMs C.int) C.int {
 		return -1
 	}
 	return C.int(core.DelayTest(C.GoString(name), C.GoString(url), int(timeoutMs)))
+}
+
+//export clash_core_traffic
+func clash_core_traffic(upBps, downBps *C.longlong) C.int {
+	if upBps == nil || downBps == nil {
+		return -1
+	}
+	up, down, ok := core.Traffic()
+	if !ok {
+		return -1
+	}
+	*upBps = C.longlong(up)
+	*downBps = C.longlong(down)
+	return 0
 }
 
 func main() {}
