@@ -955,7 +955,12 @@ private fun yamlQuote(s: String): String = "\"" + s.replace("\\", "\\\\").replac
  * up as through-proxy latency). UDP-only nodes (hysteria2 / wireguard /
  * masque) may honestly show timeout here. Untested nodes show 未测.
  */
-fun coreDelayOrNull(proxyName: String): Long? = null // TODO(core): GoCore.delay(...)
+fun coreDelayOrNull(proxyName: String): Long? {
+    // Real through-proxy delay from the Go core when it is running;
+    // null (fall back to TCP timing, labelled as such) otherwise.
+    val d = GoCore.delay(proxyName, "https://www.gstatic.com/generate_204", 8000)
+    return if (d >= 0) d else null
+}
 
 /** Real TCP connect timing in ms, or null on timeout/refusal. Blocking: IO only. */
 fun measureTcpDelay(node: ProxyNode, timeoutMs: Int = 5000): Long? {
