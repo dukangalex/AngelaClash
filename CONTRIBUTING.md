@@ -1,14 +1,9 @@
-## Contributing to Clash for Android
+# Contributing
 
-#### Code Style
-
-Please use `Android Studio` or `Intellij IDEA` to open the project and use the project code style profile.
-
-`File` -> `Settings` -> `Editor` -> `Code Style` -> `C/C++ and Kotlin` -> `Scheme` -> `Project`
-
-
-
-#### License
-
-Contributing to Clash for Android that assumes you allow code to be merged into closed-source branch of Clash for Android. Other terms follow the [GPLv3](https://www.gnu.org/licenses/gpl-3.0.html)
-
+- Read `docs/architecture.md` and `docs/compatibility.md` first.
+- Behavior compatibility with mihomo is the baseline; changes that alter
+  observable behavior need a differential test or a written rationale.
+- No telemetry, no private data in code, fixtures, screenshots, or logs.
+  Subscription URLs, tokens, and node credentials never enter the repo.
+- UI text is Simplified Chinese; identifiers and paths stay as-is.
+- Small changes are batched; every change lists its acceptance checks.

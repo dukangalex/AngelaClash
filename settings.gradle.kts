@@ -1,16 +1,16 @@
-rootProject.name = "AngelaClash"
-
-include(":app")
-include(":core")
-include(":service")
-include(":design")
-include(":common")
-include(":hideapi")
-
 pluginManagement {
     repositories {
-        mavenLocal()
+        google()
         mavenCentral()
         gradlePluginPortal()
     }
 }
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = "AngelaClashConcept"
+include(":app")
