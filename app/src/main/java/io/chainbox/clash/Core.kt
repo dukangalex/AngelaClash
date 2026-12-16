@@ -146,9 +146,11 @@ class ClashVpnService : VpnService() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val started = startTun()
-        CoreState.setConnected(started, if (started) "" else CoreState.lastError)
-        if (!started) stopSelf()
+        Thread {
+            val started = startTun()
+            CoreState.setConnected(started, if (started) "" else CoreState.lastError)
+            if (!started) stopSelf()
+        }.start()
         return START_STICKY
     }
 
@@ -169,14 +171,43 @@ class ClashVpnService : VpnService() {
                 CoreState.lastError = "系统拒绝建立 TUN"
                 return false
             }
-            // Go core JNI entry lands next stage; until then do not keep
-            // a TUN that would black-hole traffic. Report honestly.
             if (!GoCore.available) {
-                CoreState.lastError = "内核通路未就绪：Go 核心 JNI 封装为下一阶段，本阶段 TUN 已验证可建立，未保持连接以免断网"
+                CoreState.lastError = "内核加载失败：${GoCore.loadError}"
                 stopTun()
                 return false
             }
-            GoCore.start(tun!!.fd)
+            // Build the runtime config from local conversion output.
+            // Subscription originals stay on device; nothing is logged.
+            val store = Store(this)
+            val subs = store.loadSubscriptions()
+            val nodes = subs.flatMap { it.nodes }
+            if (nodes.isEmpty()) {
+                CoreState.lastError = "还没有订阅节点，先到订阅页导入"
+                stopTun()
+                return false
+            }
+            val home = File(filesDir, "core").apply { mkdirs() }
+            for (name in listOf("GeoSite.dat", "GeoIP.dat")) {
+                val out = File(home, name)
+                if (!out.exists() || out.length() == 0L) {
+                    assets.open(name).use { input ->
+                        out.outputStream().use { input.copyTo(it) }
+                    }
+                }
+            }
+            val config = File(home, "config.yaml")
+            config.writeText(
+                generateConfig(
+                    nodes, store.selectedNode, store.mode,
+                    subs.flatMap { it.providers }, store.chainEnabled,
+                )
+            )
+            val ok = GoCore.start(config.absolutePath, home.absolutePath, tun!!.fd)
+            if (!ok) {
+                CoreState.lastError = "内核启动失败：${GoCore.lastError()}"
+                stopTun()
+            }
+            ok
         } catch (e: Exception) {
             CoreState.lastError = "TUN 建立失败：${e.javaClass.simpleName}"
             stopTun()
@@ -185,6 +216,7 @@ class ClashVpnService : VpnService() {
     }
 
     private fun stopTun() {
+        GoCore.stop()
         runCatching { tun?.close() }
         tun = null
     }
@@ -206,19 +238,65 @@ class ClashVpnService : VpnService() {
     }
 }
 
-/** Go mihomo core via JNI c-shared. Stage 1: interface + honest state. */
+/**
+ * Go mihomo core via JNI c-shared (core-go/libclash_core.so,
+ * mihomo v1.19.35). Contract: core-go/README.md. Start blocks until
+ * listeners are up — call from a worker thread. The core dups the
+ * TUN fd; the service keeps ownership of its ParcelFileDescriptor.
+ */
 object GoCore {
     @Volatile var available: Boolean = false
+        private set
+
+    @Volatile var loadError: String = ""
         private set
 
     init {
         available = runCatching {
             System.loadLibrary("clash_core")
+            System.loadLibrary("acrm_jni")
             true
-        }.getOrDefault(false)
+        }.getOrElse {
+            loadError = "${it.javaClass.simpleName}: ${it.message}"
+            android.util.Log.e("ACRM_SELFTEST", "core load failed: $loadError")
+            false
+        }
     }
 
-    fun start(tunFd: Int): Boolean = false // replaced when libclash_core lands
+    private external fun nativeVersion(): String
+    private external fun nativeStart(configPath: String, homeDir: String, tunFd: Int): Int
+    private external fun nativeStop(): Int
+    private external fun nativeIsRunning(): Boolean
+    private external fun nativeLastError(): String
+    private external fun nativeDelayTest(name: String, url: String, timeoutMs: Int): Int
+
+    fun version(): String = if (available) runCatching { nativeVersion() }.getOrDefault("") else ""
+
+    fun isRunning(): Boolean = available && runCatching { nativeIsRunning() }.getOrDefault(false)
+
+    fun lastError(): String =
+        if (available) runCatching { nativeLastError() }.getOrDefault("") else loadError
+
+    /** Blocking. Returns true when the core is up. */
+    fun start(configPath: String, homeDir: String, tunFd: Int): Boolean {
+        if (!available) return false
+        return runCatching { nativeStart(configPath, homeDir, tunFd) == 0 }
+            .getOrElse {
+                loadError = "${it.javaClass.simpleName}: ${it.message}"
+                false
+            }
+    }
+
+    fun stop() {
+        if (available) runCatching { nativeStop() }
+    }
+
+    /** Real through-proxy delay in ms, -1 failure, -2 core not running. */
+    fun delay(proxyName: String, testUrl: String, timeoutMs: Int): Long {
+        if (!available || !isRunning()) return -2
+        return runCatching { nativeDelayTest(proxyName, testUrl, timeoutMs).toLong() }
+            .getOrDefault(-1)
+    }
 }
 
 object CoreState {

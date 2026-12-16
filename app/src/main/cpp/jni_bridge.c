@@ -49,3 +49,57 @@ JNIEXPORT void JNICALL
 Java_io_chainbox_clash_RuleMatch_nativeFree(JNIEnv *env, jobject thiz, jlong handle) {
     acrm_free((acrm_rule_set *)(intptr_t)handle);
 }
+
+/* JNI bridge to the Go mihomo core (core-go, libclash_core.so).
+ * Contract: core-go/README.md. Start blocks until listeners are up;
+ * call from a worker thread. The core dups the TUN fd. */
+extern const char *clash_core_version(void);
+extern int clash_core_start(const char *config_path, const char *home_dir, int tun_fd);
+extern int clash_core_stop(void);
+extern int clash_core_is_running(void);
+extern const char *clash_core_last_error(void);
+extern int clash_core_delay_test(const char *name, const char *url, int timeout_ms);
+
+JNIEXPORT jstring JNICALL
+Java_io_chainbox_clash_GoCore_nativeVersion(JNIEnv *env, jobject thiz) {
+    return (*env)->NewStringUTF(env, clash_core_version());
+}
+
+JNIEXPORT jint JNICALL
+Java_io_chainbox_clash_GoCore_nativeStart(JNIEnv *env, jobject thiz,
+                                          jstring configPath, jstring homeDir, jint tunFd) {
+    const char *cfg = (*env)->GetStringUTFChars(env, configPath, NULL);
+    const char *home = (*env)->GetStringUTFChars(env, homeDir, NULL);
+    if (!cfg || !home) return -1;
+    int rc = clash_core_start(cfg, home, (int)tunFd);
+    (*env)->ReleaseStringUTFChars(env, configPath, cfg);
+    (*env)->ReleaseStringUTFChars(env, homeDir, home);
+    return (jint)rc;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_chainbox_clash_GoCore_nativeStop(JNIEnv *env, jobject thiz) {
+    return (jint)clash_core_stop();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_chainbox_clash_GoCore_nativeIsRunning(JNIEnv *env, jobject thiz) {
+    return clash_core_is_running() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_chainbox_clash_GoCore_nativeLastError(JNIEnv *env, jobject thiz) {
+    return (*env)->NewStringUTF(env, clash_core_last_error());
+}
+
+JNIEXPORT jint JNICALL
+Java_io_chainbox_clash_GoCore_nativeDelayTest(JNIEnv *env, jobject thiz,
+                                              jstring name, jstring url, jint timeoutMs) {
+    const char *n = (*env)->GetStringUTFChars(env, name, NULL);
+    const char *u = (*env)->GetStringUTFChars(env, url, NULL);
+    if (!n || !u) return -1;
+    int rc = clash_core_delay_test(n, u, (int)timeoutMs);
+    (*env)->ReleaseStringUTFChars(env, name, n);
+    (*env)->ReleaseStringUTFChars(env, url, u);
+    return (jint)rc;
+}
