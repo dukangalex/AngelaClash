@@ -143,8 +143,34 @@ class ClashVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             stopTun()
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
+        }
+        // Foreground immediately: declared specialUse FGS, and Android
+        // rejects background startService / kills non-foreground VPN
+        // services when the screen locks.
+        runCatching {
+            val nm = getSystemService(android.app.NotificationManager::class.java)
+            nm.createNotificationChannel(
+                android.app.NotificationChannel(
+                    "vpn", "VPN 连接",
+                    android.app.NotificationManager.IMPORTANCE_LOW,
+                )
+            )
+            val notif = android.app.Notification.Builder(this, "vpn")
+                .setContentTitle("AngelaClash 已连接")
+                .setContentText("流量经代理出口，国内直连")
+                .setSmallIcon(android.R.drawable.ic_lock_lock)
+                .build()
+            if (android.os.Build.VERSION.SDK_INT >= 34) {
+                startForeground(
+                    1, notif,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                )
+            } else {
+                startForeground(1, notif)
+            }
         }
         Thread {
             val started = startTun()

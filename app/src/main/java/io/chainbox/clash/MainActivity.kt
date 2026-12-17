@@ -116,7 +116,11 @@ class MainActivity : ComponentActivity() {
         if (intent?.getBooleanExtra("vpnconnect", false) == true) {
             val prep = android.net.VpnService.prepare(this)
             if (prep == null) {
-                startService(Intent(this, ClashVpnService::class.java))
+                runCatching {
+                    startForegroundService(Intent(this, ClashVpnService::class.java))
+                }.onFailure {
+                    android.util.Log.i("ACRM_VPNTEST", "start failed: ${it.javaClass.simpleName}")
+                }
                 android.util.Log.i("ACRM_VPNTEST", "start requested, consent already granted")
             } else {
                 android.util.Log.i("ACRM_VPNTEST", "consent not granted, cannot start")
@@ -210,7 +214,7 @@ private fun App(startTab: String? = null) {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            context.startService(Intent(context, ClashVpnService::class.java))
+            context.startForegroundService(Intent(context, ClashVpnService::class.java))
         } else {
             coreError = "未获得 VPN 授权"
         }
@@ -232,7 +236,7 @@ private fun App(startTab: String? = null) {
                         store = store,
                         subs = subs,
                         selectedNode = selectedNode,
-                        onSelectExit = { selectedNode = it; store.selectedNode = it },
+                        onSelectExit = { selectedNode = it; store.selectedNode = it; store.selectedExplicit = true },
                         onSubsChanged = { subs = store.loadSubscriptions() },
                         onBack = { showChain = false },
                     )
@@ -278,7 +282,7 @@ private fun App(startTab: String? = null) {
                             } else {
                                 val prep = VpnService.prepare(context)
                                 if (prep != null) vpnLauncher.launch(prep)
-                                else context.startService(Intent(context, ClashVpnService::class.java))
+                                else context.startForegroundService(Intent(context, ClashVpnService::class.java))
                             }
                         },
                         onGoSubs = { tab = Tab.SUBS },
@@ -290,7 +294,7 @@ private fun App(startTab: String? = null) {
                     tab == Tab.PROXY -> ProxyScreen(
                         subs = subs,
                         selectedNode = selectedNode,
-                        onSelect = { selectedNode = it; store.selectedNode = it },
+                        onSelect = { selectedNode = it; store.selectedNode = it; store.selectedExplicit = true },
                         onGoSubs = { tab = Tab.SUBS },
                         delays = delays,
                         testing = testing,

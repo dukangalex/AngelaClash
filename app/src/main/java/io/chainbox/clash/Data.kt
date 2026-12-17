@@ -112,6 +112,13 @@ class Store(context: Context) {
         get() = prefs.getString("selectedNode", "") ?: ""
         set(v) = prefs.edit().putString("selectedNode", v).apply()
 
+    /** True only when the user picked a node by hand. Grouping default:
+     *  no chain + no manual pick -> 默认代理 defaults to 自动优选, never
+     *  pinned to the first subscription node (which may be dead). */
+    var selectedExplicit: Boolean
+        get() = prefs.getBoolean("selectedExplicit", false)
+        set(v) = prefs.edit().putBoolean("selectedExplicit", v).apply()
+
     var chainEnabled: Boolean
         get() = prefs.getBoolean("chain", true)
         set(v) = prefs.edit().putBoolean("chain", v).apply()
@@ -188,6 +195,7 @@ class Store(context: Context) {
         dnsMode = dnsMode,
         dnsPreset = dnsPreset,
         logLevel = logLevel,
+        selectedExplicit = selectedExplicit,
     )
 
     /** Apply delay-test settings to the process-wide holder. */
@@ -993,6 +1001,7 @@ data class ConvertOptions(
     val dnsMode: String = "fake-ip",
     val dnsPreset: String = "aliyun",
     val logLevel: String = "warning",
+    val selectedExplicit: Boolean = false,
 )
 
 /**
@@ -1095,10 +1104,37 @@ fun generateConfig(
         } else {
             appendLine("  enhanced-mode: redir-host")
         }
-        appendLine("  default-nameserver: [223.5.5.5, 2400:3200::1, 1.1.1.1, 2606:4700:4700::1111]")
+        appendLine("  default-nameserver: [223.5.5.5, 119.29.29.29, 2400:3200::1]")
+        // Node server hostnames must resolve domestically and directly,
+        // before any proxy exists. Without proxy-server-nameserver the
+        // core used the general nameserver + foreign fallback DoH
+        // (1.1.1.1 direct, unreachable from CN) and every proxied
+        // connection died with "dns resolve failed: couldn't find ip"
+        // while direct traffic worked (2026-12-16 device evidence).
+        appendLine("  proxy-server-nameserver: [223.5.5.5, 119.29.29.29, 2400:3200::1]")
+        appendLine("  direct-nameserver: [223.5.5.5, 119.29.29.29, 2400:3200::1]")
         appendLine("  nameserver: [${dnsNameservers(options.dnsPreset).joinToString(", ")}]")
         if (options.converterEnabled) {
-            appendLine("  fallback: [\"https://1.1.1.1/dns-query\", \"https://[2606:4700:4700::1111]/dns-query\"]")
+            // CN domains resolve domestically; non-CN via DoH through the
+            // proxy group itself (never direct foreign DoH, which times
+            // out and poisons the whole resolution).
+            val domestic = dnsNameservers(
+                if (options.dnsPreset in listOf("cloudflare", "google")) "aliyun"
+                else options.dnsPreset
+            ).joinToString(", ")
+            appendLine("  nameserver-policy:")
+            appendLine("    \"geosite:cn\": [$domestic]")
+            appendLine("    \"geosite:geolocation-!cn\": " +
+                "[\"https://1.1.1.1/dns-query#默认代理\", " +
+                "\"https://dns.google/dns-query#默认代理\"]")
+            if (options.dnsMode == "fake-ip") {
+                appendLine("  fake-ip-filter:")
+                appendLine("    - \"*.lan\"")
+                appendLine("    - \"*.local\"")
+                appendLine("    - \"+.msftconnecttest.com\"")
+                appendLine("    - \"+.msftncsi.com\"")
+                appendLine("    - \"localhost.ptlogin2.qq.com\"")
+            }
         }
         appendLine("proxies:")
         nodes.forEach { emitProxy(this, it, it.name, chain = false) }
@@ -1131,9 +1167,14 @@ fun generateConfig(
             appendLine("    type: select")
             appendLine("    proxies: [${orderedEntry.joinToString(", ") { yamlQuote(it) }}]")
         } else {
-            // No chain groups at all: 默认代理 first member is the selected
-            // real exit node, traffic goes straight to it.
-            appendLine("    proxies: [${orderedNames.joinToString(", ") { yamlQuote(it) }}, 自动优选]")
+            // No chain groups at all. Manual pick -> that node first;
+            // otherwise 自动优选 first (grouping default), so a dead
+            // first node cannot black-hole all proxied traffic.
+            if (options.selectedExplicit) {
+                appendLine("    proxies: [${orderedNames.joinToString(", ") { yamlQuote(it) }}, 自动优选]")
+            } else {
+                appendLine("    proxies: [自动优选, ${orderedNames.joinToString(", ") { yamlQuote(it) }}]")
+            }
         }
         appendLine("  - name: 自动优选")
         appendLine("    type: url-test")
