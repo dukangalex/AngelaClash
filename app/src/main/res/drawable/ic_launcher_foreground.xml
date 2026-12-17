@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- B 极简舵轮 (icon-b-wheel-minimal.svg), scaled into adaptive safe zone -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="0.075" android:scaleY="0.075"
+        android:translateX="15.6" android:translateY="15.6">
+        <path android:strokeColor="#a8ab84" android:strokeWidth="60" android:strokeLineCap="round"
+            android:pathData="M512,426 L512,144 M586,469 L831,328 M586,555 L831,696 M512,598 L512,880 M438,555 L193,696 M438,469 L193,328"/>
+        <path android:fillColor="#a8ab84"
+            android:pathData="M512,126 m-38,0 a38,38 0 1,0 76,0 a38,38 0 1,0 -76,0 M846,319 m-38,0 a38,38 0 1,0 76,0 a38,38 0 1,0 -76,0 M846,705 m-38,0 a38,38 0 1,0 76,0 a38,38 0 1,0 -76,0 M512,898 m-38,0 a38,38 0 1,0 76,0 a38,38 0 1,0 -76,0 M178,705 m-38,0 a38,38 0 1,0 76,0 a38,38 0 1,0 -76,0 M178,319 m-38,0 a38,38 0 1,0 76,0 a38,38 0 1,0 -76,0"/>
+        <path android:strokeColor="#a8ab84" android:strokeWidth="76" android:fillColor="#00000000"
+            android:pathData="M512,512 m-282,0 a282,282 0 1,0 564,0 a282,282 0 1,0 -564,0"/>
+        <path android:fillColor="#14150d" android:strokeColor="#d3d7ae" android:strokeWidth="40"
+            android:pathData="M512,512 m-92,0 a92,92 0 1,0 184,0 a92,92 0 1,0 -184,0"/>
+        <path android:fillColor="#eef0d2"
+            android:pathData="M512,512 m-34,0 a34,34 0 1,0 68,0 a34,34 0 1,0 -68,0"/>
+    </group>
+</vector>

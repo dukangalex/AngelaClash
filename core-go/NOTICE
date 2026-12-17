@@ -1,0 +1,12 @@
+libclash_core.so embeds the mihomo kernel:
+
+  MetaCubeX/mihomo v1.19.35 — https://github.com/MetaCubeX/mihomo
+  Licensed under the GNU General Public License v3.0 (GPL-3.0).
+  Full license text: LICENSE in the mihomo source tree
+  (../../rust-rule-match/mihomo-src/LICENSE), and at
+  https://www.gnu.org/licenses/gpl-3.0.txt
+
+mihomo in turn bundles third-party components under their own licenses
+(see its go.mod / module tree). The wrapper code in this directory
+(main.go, internal/core, cmd/smoke) is part of AngelaClash and is
+distributed under GPL-3.0 as a combined work with mihomo.
